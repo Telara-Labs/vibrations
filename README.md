@@ -56,4 +56,8 @@ Held waits, a loopback HTTP listener, a relay for hosted agents to reach this no
 
 ## Telara CLI
 
-`integration/telara-cli-coordination.patch` adds `telara coordination serve` to the Telara CLI. It applies to `services/cli/cmd` and needs this module in the CLI's `go.mod`, so it waits for a published version. It passed its tests and a two-process run against a CLI binary built in a clean copy of the CLI with this module attached through a workspace file.
+`integration/telara-cli-coordination.patch` adds `telara coordination serve` to the Telara CLI. It needs this module in the CLI's `go.mod`, so it waits for a published version.
+
+With `--hosted` the command publishes claims and releases, never message text, to the Telara gateway tool `telara_coordination_publish`, using the MCP key the CLI already holds. The gateway records them under the caller's own authenticated session. A refusal from the gateway is reported in the tool result and the local claim stays.
+
+The patch passed its tests, the CLI poll guard, and a two-process run of a CLI binary built in a clean copy of the CLI with this module attached through a workspace file. The hosted tests use a fake gateway, so the real gateway path has not run end to end.

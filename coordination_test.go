@@ -742,7 +742,7 @@ func TestUplinkPublishesClaimsAndReportsFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	mu.Lock()
-	if len(got) != 2 || got[0].Kind != "claim" || got[0].Resource != "path:src/x.go" || got[1].Kind != "release" || got[0].Team != "red" {
+	if len(got) != 2 || got[0].Kind != "claim" || got[0].Resource != "path:src/x.go" || got[0].Name != "src/x.go" || got[1].Kind != "release" || got[0].Team != "red" {
 		t.Errorf("events = %+v", got)
 	}
 	for _, e := range got {

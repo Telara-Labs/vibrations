@@ -298,7 +298,7 @@ func (s *Service) Claim(ctx context.Context, who Identity, resource, note string
 		}
 	}
 	notes = append(notes, s.publish(ctx, Event{Kind: "claim", Workspace: who.Workspace, User: who.User, Team: who.Team,
-		Session: who.Session, Client: who.Client, Resource: key, At: now, Expires: expires})...)
+		Session: who.Session, Client: who.Client, Resource: key, Name: strings.TrimSpace(resource), At: now, Expires: expires})...)
 	return Claim{Resource: key, Session: who.Session, User: who.User, Note: note, Expires: expires}, notes, nil
 }
 
@@ -321,7 +321,7 @@ func (s *Service) Release(ctx context.Context, who Identity, resource string) ([
 		return nil, err
 	}
 	return s.publish(ctx, Event{Kind: "release", Workspace: who.Workspace, User: who.User, Team: who.Team,
-		Session: who.Session, Client: who.Client, Resource: key, At: s.now()}), nil
+		Session: who.Session, Client: who.Client, Resource: key, Name: strings.TrimSpace(resource), At: s.now()}), nil
 }
 
 type channelRow struct {

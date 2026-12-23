@@ -126,6 +126,7 @@ type Event struct {
 	Session   string    `json:"session"`
 	Client    string    `json:"client,omitempty"`
 	Resource  string    `json:"resource,omitempty"`
+	Name      string    `json:"name,omitempty"`
 	At        time.Time `json:"at"`
 	Expires   time.Time `json:"expires,omitempty"`
 }
