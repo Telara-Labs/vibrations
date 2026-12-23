@@ -1,0 +1,117 @@
+package coordination
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+)
+
+type Tool struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+type Result struct {
+	Data   any      `json:"data,omitempty"`
+	Notes  []string `json:"notes,omitempty"`
+	Unread []Unread `json:"unread,omitempty"`
+}
+
+func obj(required []string, props map[string]any) map[string]any {
+	if required == nil {
+		required = []string{}
+	}
+	return map[string]any{"type": "object", "properties": props, "required": required}
+}
+
+var (
+	pString = map[string]any{"type": "string"}
+	pList   = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
+)
+
+func Tools() []Tool {
+	kinds := map[string]any{"type": "string", "enum": []string{"note", "question", "decision", "handoff"}}
+	chKinds := map[string]any{"type": "string", "enum": []string{"resource", "task", "team", "direct", "announcement"}}
+	return []Tool{
+		{"session_list", "List live sessions in reach, optionally only those holding a resource.", obj(nil, map[string]any{"resource": pString})},
+		{"claim_resource", "Claim a resource such as a path, ticket or URL. The result names other sessions already holding it.", obj([]string{"resource"}, map[string]any{"resource": pString, "note": pString, "ttl_minutes": map[string]any{"type": "integer"}})},
+		{"release_resource", "Release a claim this session holds.", obj([]string{"resource"}, map[string]any{"resource": pString})},
+		{"open_channel", "Open or join a channel for a resource, task, team, direct peer session, or the workspace announcements.", obj([]string{"kind"}, map[string]any{"kind": chKinds, "resource": pString, "name": pString, "peer": pString})},
+		{"join_channel", "Join a channel this session can see.", obj([]string{"channel_id"}, map[string]any{"channel_id": pString})},
+		{"list_channels", "List open channels in reach with unread counts.", obj(nil, map[string]any{})},
+		{"write_message", "Send a short typed message to a channel this session joined.", obj([]string{"channel_id", "kind", "body"}, map[string]any{"channel_id": pString, "kind": kinds, "body": pString})},
+		{"read_message", "Read unread messages in a joined channel. A closed channel returns its whole transcript.", obj([]string{"channel_id"}, map[string]any{"channel_id": pString, "all": map[string]any{"type": "boolean"}})},
+		{"close_channel", "Close a channel with typed summary fields. The channel is sealed afterwards.", obj([]string{"channel_id"}, map[string]any{"channel_id": pString, "decisions": pList, "handoffs": pList, "unanswered": pList})},
+	}
+}
+
+func argStr(a map[string]any, k string) string {
+	v, _ := a[k].(string)
+	return v
+}
+
+func argStrs(a map[string]any, k string) []string {
+	raw, _ := a[k].([]any)
+	out := make([]string, 0, len(raw))
+	for _, v := range raw {
+		if s, ok := v.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func argInt(a map[string]any, k string) int {
+	switch v := a[k].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	}
+	return 0
+}
+
+func (s *Service) Call(ctx context.Context, who Identity, name string, args map[string]any) (Result, error) {
+	var res Result
+	var err error
+	switch name {
+	case "session_list":
+		res.Data, err = s.SessionList(ctx, who, argStr(args, "resource"))
+	case "claim_resource":
+		res.Data, res.Notes, err = s.Claim(ctx, who, argStr(args, "resource"), argStr(args, "note"),
+			time.Duration(argInt(args, "ttl_minutes"))*time.Minute)
+	case "release_resource":
+		res.Notes, err = s.Release(ctx, who, argStr(args, "resource"))
+		res.Data = map[string]bool{"released": err == nil}
+	case "open_channel":
+		res.Data, err = s.OpenChannel(ctx, who, Kind(argStr(args, "kind")), argStr(args, "resource"), argStr(args, "name"), argStr(args, "peer"))
+	case "join_channel":
+		res.Data, err = s.JoinChannel(ctx, who, argStr(args, "channel_id"))
+	case "list_channels":
+		res.Data, err = s.ListChannels(ctx, who)
+	case "write_message":
+		var id int64
+		id, err = s.Send(ctx, who, argStr(args, "channel_id"), MessageKind(argStr(args, "kind")), argStr(args, "body"))
+		res.Data = map[string]int64{"message_id": id}
+	case "read_message":
+		all, _ := args["all"].(bool)
+		res.Data, err = s.Read(ctx, who, argStr(args, "channel_id"), all)
+	case "close_channel":
+		err = s.CloseChannel(ctx, who, argStr(args, "channel_id"), CloseInput{
+			Decisions: argStrs(args, "decisions"), Handoffs: argStrs(args, "handoffs"), Unanswered: argStrs(args, "unanswered")})
+		res.Data = map[string]bool{"closed": err == nil}
+	default:
+		return res, fmt.Errorf("%w: unknown tool %q", ErrBadInput, name)
+	}
+	if err != nil {
+		return Result{}, err
+	}
+	unread, uerr := s.Unread(ctx, who)
+	if uerr != nil && !errors.Is(uerr, ErrDisabled) {
+		return Result{}, uerr
+	}
+	res.Unread = unread
+	return res, nil
+}

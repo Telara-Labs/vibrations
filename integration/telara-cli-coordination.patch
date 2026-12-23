@@ -1,0 +1,172 @@
+--- /dev/null
++++ b/services/cli/cmd/coordination.go	2026-12-23 14:37:11
+@@ -0,0 +1,95 @@
++package cmd
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/hex"
++	"fmt"
++	"os"
++	"path/filepath"
++
++	"github.com/Telara-Labs/vibrations"
++	"github.com/spf13/cobra"
++	"gitlab.com/telara-labs/telara-cli/services/cli/internal/config"
++)
++
++var coordinationCmd = &cobra.Command{
++	Use:   "coordination",
++	Short: "Presence, claims and channels between agents on this machine",
++}
++
++func newCoordinationServeCmd() *cobra.Command {
++	var reach, team, workspace, session, dir string
++	c := &cobra.Command{
++		Use:   "serve",
++		Short: "Serve the coordination tools to an MCP client over stdio",
++		Args:  cobra.NoArgs,
++		RunE: func(cmd *cobra.Command, _ []string) error {
++			level := coordination.Reach(reach)
++			switch level {
++			case coordination.ReachOwn, coordination.ReachTeam, coordination.ReachWorkspace:
++			default:
++				return fmt.Errorf("reach must be own, team or workspace, not %q", reach)
++			}
++			if dir == "" {
++				base, err := config.ConfigDir()
++				if err != nil {
++					return err
++				}
++				dir = filepath.Join(base, "coordination")
++			}
++			if session == "" {
++				b := make([]byte, 6)
++				if _, err := rand.Read(b); err != nil {
++					return err
++				}
++				session = hex.EncodeToString(b)
++			}
++			if err := os.MkdirAll(dir, 0o700); err != nil {
++				return err
++			}
++			sealer, err := coordination.LoadKeySealer(filepath.Join(dir, "workspace.key"))
++			if err != nil {
++				return err
++			}
++			svc, err := coordination.Open(coordination.Options{
++				Path:   filepath.Join(dir, "coordination.db"),
++				Policy: coordination.FixedPolicy{Level: level},
++				Sealer: sealer,
++			})
++			if err != nil {
++				return err
++			}
++			defer svc.Close()
++			srv := &coordination.Server{
++				Service: svc,
++				Auth:    coordinationAuth{LocalAuth: coordination.LocalAuth{Workspace: workspace, Session: session}, team: team},
++				Name:    "telara-coordination",
++				Version: "0.1.0",
++			}
++			return srv.Serve(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout())
++		},
++	}
++	c.Flags().StringVar(&reach, "reach", "own", "who this session sees, own, team or workspace")
++	c.Flags().StringVar(&team, "team", "", "team name of this session")
++	c.Flags().StringVar(&workspace, "workspace", "local", "workspace name")
++	c.Flags().StringVar(&session, "session", "", "session id, generated when empty")
++	c.Flags().StringVar(&dir, "dir", "", "data directory")
++	return c
++}
++
++type coordinationAuth struct {
++	coordination.LocalAuth
++	team string
++}
++
++func (a coordinationAuth) Identify(ctx context.Context, meta map[string]string) (coordination.Identity, error) {
++	id, err := a.LocalAuth.Identify(ctx, meta)
++	id.Team = a.team
++	return id, err
++}
++
++func init() {
++	coordinationCmd.AddCommand(newCoordinationServeCmd())
++	rootCmd.AddCommand(coordinationCmd)
++}
+--- /dev/null
++++ b/services/cli/cmd/coordination_test.go	2026-12-23 14:37:11
+@@ -0,0 +1,71 @@
++package cmd
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"strings"
++	"testing"
++)
++
++func serveCoordination(t *testing.T, dir, session string, lines ...string) []map[string]any {
++	t.Helper()
++	c := newCoordinationServeCmd()
++	var out bytes.Buffer
++	c.SetIn(strings.NewReader(strings.Join(lines, "\n") + "\n"))
++	c.SetOut(&out)
++	c.SetArgs([]string{"--dir", dir, "--session", session, "--reach", "own"})
++	if err := c.ExecuteContext(context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	var res []map[string]any
++	for _, l := range strings.Split(strings.TrimSpace(out.String()), "\n") {
++		var m map[string]any
++		if err := json.Unmarshal([]byte(l), &m); err != nil {
++			t.Fatalf("bad line %q: %v", l, err)
++		}
++		res = append(res, m)
++	}
++	return res
++}
++
++func toolText(t *testing.T, resp map[string]any) string {
++	t.Helper()
++	return resp["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
++}
++
++func TestCoordinationServeSharesOneStoreBetweenSessions(t *testing.T) {
++	dir := t.TempDir()
++	init := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"claude-code"}}}`
++	claim := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"claim_resource","arguments":{"resource":"src/a.go","note":"editing"}}}`
++	first := serveCoordination(t, dir, "one", init, claim)
++	if !strings.Contains(toolText(t, first[1]), `"resource":"path:src/a.go"`) {
++		t.Fatalf("first claim = %s", toolText(t, first[1]))
++	}
++	second := serveCoordination(t, dir, "two", init, claim)
++	text := toolText(t, second[1])
++	if !strings.Contains(text, "session one already holds path:src/a.go") || !strings.Contains(text, "editing") {
++		t.Fatalf("second claim lacks the overlap note: %s", text)
++	}
++	list := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"session_list","arguments":{}}}`
++	third := serveCoordination(t, dir, "two", init, list)
++	if !strings.Contains(toolText(t, third[1]), `"session":"one"`) {
++		t.Fatalf("session list = %s", toolText(t, third[1]))
++	}
++}
++
++func TestCoordinationServeRefusesUnknownReach(t *testing.T) {
++	c := newCoordinationServeCmd()
++	c.SetArgs([]string{"--dir", t.TempDir(), "--reach", "everyone"})
++	c.SetIn(strings.NewReader(""))
++	if err := c.ExecuteContext(context.Background()); err == nil || !strings.Contains(err.Error(), "reach must be") {
++		t.Fatalf("error = %v", err)
++	}
++}
++
++func TestCoordinationCommandIsRegistered(t *testing.T) {
++	found, _, err := rootCmd.Find([]string{"coordination", "serve"})
++	if err != nil || found.Name() != "serve" {
++		t.Fatalf("find = %v, %v", found, err)
++	}
++}
