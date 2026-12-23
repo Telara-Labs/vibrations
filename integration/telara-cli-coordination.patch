@@ -1,5 +1,5 @@
---- /dev/null
-+++ b/services/cli/cmd/coordination.go	2026-12-23 14:37:11
+--- /dev/null	2026-12-23 14:49:09
++++ b/services/cli/cmd/coordination.go	2026-12-23 14:49:04
 @@ -0,0 +1,95 @@
 +package cmd
 +
@@ -96,7 +96,7 @@
 +	coordinationCmd.AddCommand(newCoordinationServeCmd())
 +	rootCmd.AddCommand(coordinationCmd)
 +}
---- /dev/null
+--- /dev/null	2026-12-23 14:49:09
 +++ b/services/cli/cmd/coordination_test.go	2026-12-23 14:37:11
 @@ -0,0 +1,71 @@
 +package cmd
