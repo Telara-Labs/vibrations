@@ -1,73 +1,75 @@
 package coordination
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 const presenceTTL = 30 * time.Minute
 
-const schema = `
-CREATE TABLE IF NOT EXISTS presence (
-	workspace TEXT NOT NULL, session TEXT NOT NULL, user TEXT NOT NULL, team TEXT NOT NULL,
-	client TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY (workspace, session));
-CREATE TABLE IF NOT EXISTS claims (
-	workspace TEXT NOT NULL, resource TEXT NOT NULL, session TEXT NOT NULL, user TEXT NOT NULL,
-	team TEXT NOT NULL, note TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (workspace, resource, session));
-CREATE TABLE IF NOT EXISTS notes (
-	workspace TEXT NOT NULL, session TEXT NOT NULL, peer TEXT NOT NULL, resource TEXT NOT NULL,
-	PRIMARY KEY (workspace, session, peer, resource));
-CREATE TABLE IF NOT EXISTS channels (
-	id TEXT PRIMARY KEY, workspace TEXT NOT NULL, kind TEXT NOT NULL, resource TEXT NOT NULL,
-	name TEXT NOT NULL, reach TEXT NOT NULL, owner_user TEXT NOT NULL, owner_team TEXT NOT NULL,
-	allowed TEXT NOT NULL, created INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0, sealed INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS members (
-	channel TEXT NOT NULL, session TEXT NOT NULL, user TEXT NOT NULL, last_read INTEGER NOT NULL DEFAULT 0,
-	PRIMARY KEY (channel, session));
-CREATE TABLE IF NOT EXISTS messages (
-	id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, session TEXT NOT NULL, user TEXT NOT NULL,
-	kind TEXT NOT NULL, body BLOB NOT NULL, at INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS messages_channel ON messages (channel, id);
-CREATE TABLE IF NOT EXISTS segments (channel TEXT PRIMARY KEY, body BLOB NOT NULL, count INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS audit (
-	id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, workspace TEXT NOT NULL,
-	actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL);
-`
-
 type Options struct {
 	Path          string
 	Policy        Policy
+	Access        Access
 	Sealer        Sealer
 	Audit         Audit
 	Feed          Feed
 	Uplink        Uplink
 	Screener      Screener
 	CanAnnounce   func(ctx context.Context, who Identity) bool
+	OnDeadline    func(ctx context.Context, workspace, channel string, at time.Time) error
 	HotAfterClose time.Duration
+	IdleClose     time.Duration
+	KeepClosed    time.Duration
 	Clock         func() time.Time
 }
 
 type Service struct {
-	db   *sql.DB
-	opts Options
+	store Store
+	db    *sql.DB
+	opts  Options
 }
 
 func Open(opts Options) (*Service, error) {
 	if opts.Policy == nil || opts.Sealer == nil {
 		return nil, fmt.Errorf("%w: policy and sealer are required", ErrBadInput)
+	}
+	local, err := openSQLite(opts.Path)
+	if err != nil {
+		return nil, err
+	}
+	s, err := New(local, opts)
+	if err != nil {
+		local.Close()
+		return nil, err
+	}
+	s.db = local.db
+	due, err := local.unsealed(context.Background(), s.now().Add(-opts.HotAfterClose))
+	if err != nil {
+		local.Close()
+		return nil, err
+	}
+	for _, c := range due {
+		if err := s.seal(context.Background(), c); err != nil {
+			local.Close()
+			return nil, fmt.Errorf("seal channel %s: %w", c.ID, err)
+		}
+	}
+	return s, nil
+}
+
+func New(store Store, opts Options) (*Service, error) {
+	if store == nil || opts.Policy == nil || opts.Sealer == nil {
+		return nil, fmt.Errorf("%w: store, policy and sealer are required", ErrBadInput)
 	}
 	if opts.Clock == nil {
 		opts.Clock = time.Now
@@ -75,28 +77,17 @@ func Open(opts Options) (*Service, error) {
 	if opts.Screener == nil {
 		opts.Screener = &PatternScreener{}
 	}
-	db, err := sql.Open("sqlite", "file:"+opts.Path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)")
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema); err != nil {
-		db.Close()
-		return nil, err
-	}
-	s := &Service{db: db, opts: opts}
-	if err := s.sealDue(context.Background()); err != nil {
-		db.Close()
-		return nil, err
-	}
-	return s, nil
+	return &Service{store: store, opts: opts}, nil
 }
 
-func (s *Service) Close() error { return s.db.Close() }
+func (s *Service) Close() error { return s.store.Close() }
 
 func (s *Service) now() time.Time { return s.opts.Clock() }
 
 func (s *Service) reach(ctx context.Context, who Identity) (Reach, error) {
+	if who.Workspace == "" || who.Session == "" {
+		return ReachOff, fmt.Errorf("%w: a workspace and a session are required", ErrBadInput)
+	}
 	r, err := s.opts.Policy.Reach(ctx, who)
 	if err != nil {
 		return ReachOff, err
@@ -107,46 +98,102 @@ func (s *Service) reach(ctx context.Context, who Identity) (Reach, error) {
 	if _, ok := reachRank[r]; !ok {
 		return ReachOff, fmt.Errorf("%w: policy returned reach %q", ErrBadInput, r)
 	}
+	if r == ReachTeam && who.Team == "" {
+		return ReachOwn, nil
+	}
 	return r, nil
 }
 
-func visible(r Reach, viewer Identity, workspace, user, team string) bool {
-	if viewer.Workspace != workspace {
+func visible(r Reach, viewer, author Identity) bool {
+	if viewer.Workspace != author.Workspace {
 		return false
 	}
 	switch r {
 	case ReachWorkspace:
 		return true
 	case ReachTeam:
-		return viewer.User == user || (viewer.Team != "" && viewer.Team == team)
+		return viewer.User == author.User || (viewer.Team != "" && viewer.Team == author.Team)
 	case ReachOwn:
-		return viewer.User == user
+		return viewer.User == author.User
 	}
 	return false
 }
 
-func (s *Service) record(ctx context.Context, who Identity, action, target string) error {
-	at := s.now()
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO audit (at, workspace, actor, action, target) VALUES (?,?,?,?,?)`,
-		at.UnixMilli(), who.Workspace, who.User+"/"+who.Session, action, target); err != nil {
+func (s *Service) sees(ctx context.Context, viewer Identity, r Reach, authors ...Identity) ([]bool, error) {
+	if len(authors) == 0 {
+		return nil, nil
+	}
+	if s.opts.Access != nil {
+		out, err := s.opts.Access.Visible(ctx, viewer, authors)
+		if err == nil && len(out) != len(authors) {
+			err = fmt.Errorf("access answered for %d of %d authors", len(out), len(authors))
+		}
+		if err != nil {
+			return nil, fmt.Errorf("check access: %w", err)
+		}
+		return out, nil
+	}
+	out := make([]bool, len(authors))
+	for i, a := range authors {
+		out[i] = visible(r, viewer, a)
+	}
+	return out, nil
+}
+
+func (s *Service) broadcast(c ChannelRecord) bool {
+	return c.Kind == KindAnnouncement && s.opts.Access == nil
+}
+
+func (s *Service) authorize(ctx context.Context, who Identity, r Reach, c ChannelRecord) error {
+	if c.Workspace != who.Workspace {
+		return ErrNotVisible
+	}
+	if s.broadcast(c) {
+		return nil
+	}
+	authors, limit := []Identity{c.Owner}, r.narrower(c.Reach)
+	if c.Kind == KindDirect {
+		if !slices.Contains(c.Pair, who.Session) {
+			return ErrNotVisible
+		}
+		members, err := s.store.Members(ctx, c.Workspace, c.ID)
+		if err != nil {
+			return err
+		}
+		for _, m := range members {
+			if m.Session != who.Session {
+				authors = append(authors, m.Identity)
+			}
+		}
+		limit = r
+	}
+	seen, err := s.sees(ctx, who, limit, authors...)
+	if err != nil {
 		return err
 	}
-	if s.opts.Audit != nil {
-		return s.opts.Audit.Record(ctx, AuditEvent{At: at, Actor: who, Action: action, Target: target})
+	if slices.Contains(seen, false) {
+		return ErrNotVisible
 	}
 	return nil
 }
 
-func (s *Service) touch(ctx context.Context, who Identity) error {
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO presence (workspace, session, user, team, client, seen) VALUES (?,?,?,?,?,?)
-		ON CONFLICT (workspace, session) DO UPDATE SET user=excluded.user, team=excluded.team, client=excluded.client, seen=excluded.seen`,
-		who.Workspace, who.Session, who.User, who.Team, who.Client, s.now().UnixMilli()); err != nil {
+func (s *Service) event(who Identity, action, target string) AuditEvent {
+	return AuditEvent{At: s.now(), Actor: who, Action: action, Target: target}
+}
+
+func (s *Service) audited(ctx context.Context, e AuditEvent) error {
+	if s.opts.Audit == nil {
+		return nil
+	}
+	return s.opts.Audit.Record(ctx, e)
+}
+
+func (s *Service) record(ctx context.Context, who Identity, action, target string) error {
+	e := s.event(who, action, target)
+	if err := s.store.Audit(ctx, e); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO members (channel, session, user, last_read)
-		SELECT c.id, ?, ?, COALESCE((SELECT MAX(m.id) FROM messages m WHERE m.channel=c.id), 0)
-		FROM channels c WHERE c.workspace=? AND c.kind=? AND c.closed=0`, who.Session, who.User, who.Workspace, string(KindAnnouncement))
-	return err
+	return s.audited(ctx, e)
 }
 
 func (s *Service) publish(ctx context.Context, e Event) []string {
@@ -159,6 +206,13 @@ func (s *Service) publish(ctx context.Context, e Event) []string {
 	return nil
 }
 
+func resourceKey(raw string) (string, error) {
+	if len(raw) > MaxResource {
+		return "", fmt.Errorf("%w: resource is longer than %d bytes", ErrBadInput, MaxResource)
+	}
+	return ResourceKey(raw)
+}
+
 func (s *Service) SessionList(ctx context.Context, who Identity, resource string) ([]Session, error) {
 	r, err := s.reach(ctx, who)
 	if err != nil {
@@ -166,78 +220,50 @@ func (s *Service) SessionList(ctx context.Context, who Identity, resource string
 	}
 	key := ""
 	if resource != "" {
-		if key, err = ResourceKey(resource); err != nil {
+		if key, err = resourceKey(resource); err != nil {
 			return nil, err
 		}
 	}
-	if err := s.touch(ctx, who); err != nil {
+	now := s.now()
+	if err := s.store.Touch(ctx, who, now); err != nil {
 		return nil, err
 	}
-	now := s.now().UnixMilli()
-	rows, err := s.db.QueryContext(ctx, `SELECT session, user, team, client, seen FROM presence
-		WHERE workspace=? AND seen>? ORDER BY seen DESC, session`, who.Workspace, now-presenceTTL.Milliseconds())
+	live, err := s.store.Sessions(ctx, who.Workspace, now.Add(-presenceTTL), now)
+	if err != nil {
+		return nil, err
+	}
+	authors := make([]Identity, len(live))
+	for i, x := range live {
+		authors[i] = x.Identity
+	}
+	seen, err := s.sees(ctx, who, r, authors...)
 	if err != nil {
 		return nil, err
 	}
 	var out []Session
-	for rows.Next() {
-		var x Session
-		var team string
-		var seen int64
-		if err := rows.Scan(&x.Session, &x.User, &team, &x.Client, &seen); err != nil {
-			rows.Close()
-			return nil, err
+	for i, x := range live {
+		self := x.Session == who.Session
+		if (!seen[i] && !self) || (key != "" && !slices.Contains(x.Claims, key)) {
+			continue
 		}
-		x.Team, x.Seen, x.Self = team, time.UnixMilli(seen), x.Session == who.Session
-		if visible(r, who, who.Workspace, x.User, team) {
-			out = append(out, x)
-		}
+		out = append(out, Session{Session: x.Session, User: x.User, Team: x.Team, Client: x.Client, Seen: x.Seen, Resource: x.Claims, Self: self})
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-	kept := out[:0]
-	for _, x := range out {
-		cr, err := s.db.QueryContext(ctx, `SELECT resource FROM claims WHERE workspace=? AND session=? AND expires>? ORDER BY resource`,
-			who.Workspace, x.Session, now)
-		if err != nil {
-			return nil, err
-		}
-		for cr.Next() {
-			var res string
-			if err := cr.Scan(&res); err != nil {
-				cr.Close()
-				return nil, err
-			}
-			x.Resource = append(x.Resource, res)
-		}
-		cr.Close()
-		if key == "" || contains(x.Resource, key) {
-			kept = append(kept, x)
-		}
-	}
-	return kept, nil
+	return out, nil
 }
 
-func contains(xs []string, v string) bool {
-	for _, x := range xs {
-		if x == v {
-			return true
-		}
-	}
-	return false
-}
+func contains(xs []string, v string) bool { return slices.Contains(xs, v) }
 
 func (s *Service) Claim(ctx context.Context, who Identity, resource, note string, ttl time.Duration) (Claim, []string, error) {
 	r, err := s.reach(ctx, who)
 	if err != nil {
 		return Claim{}, nil, err
 	}
-	key, err := ResourceKey(resource)
+	key, err := resourceKey(resource)
 	if err != nil {
 		return Claim{}, nil, err
+	}
+	if len(note) > MaxBodyBytes {
+		return Claim{}, nil, fmt.Errorf("%w: claim note is longer than %d bytes", ErrBadInput, MaxBodyBytes)
 	}
 	if err := s.screen(ctx, who, KindResource, r, r != ReachWorkspace, note); err != nil {
 		return Claim{}, nil, err
@@ -248,169 +274,120 @@ func (s *Service) Claim(ctx context.Context, who Identity, resource, note string
 	if ttl > MaxClaimTTL {
 		return Claim{}, nil, fmt.Errorf("%w: claim lifetime exceeds %s", ErrBadInput, MaxClaimTTL)
 	}
-	if err := s.touch(ctx, who); err != nil {
-		return Claim{}, nil, err
-	}
 	now := s.now()
+	if err := s.store.Touch(ctx, who, now); err != nil {
+		return Claim{}, nil, err
+	}
 	expires := now.Add(ttl)
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM claims WHERE expires<=?`, now.UnixMilli()); err != nil {
+	e := s.event(who, "claim", key)
+	if err := s.store.Claim(ctx, ClaimRecord{Holder: who, Resource: key, Note: note, Expires: expires}, now, e); err != nil {
 		return Claim{}, nil, err
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO claims (workspace, resource, session, user, team, note, expires) VALUES (?,?,?,?,?,?,?)
-		ON CONFLICT (workspace, resource, session) DO UPDATE SET note=excluded.note, expires=excluded.expires`,
-		who.Workspace, key, who.Session, who.User, who.Team, note, expires.UnixMilli()); err != nil {
+	if err := s.audited(ctx, e); err != nil {
 		return Claim{}, nil, err
 	}
-	if err := s.record(ctx, who, "claim", key); err != nil {
-		return Claim{}, nil, err
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT session, user, team, note FROM claims WHERE workspace=? AND resource=? AND session<>? AND expires>?`,
-		who.Workspace, key, who.Session, now.UnixMilli())
+	notes, err := s.overlapNotes(ctx, who, r, key, now)
 	if err != nil {
 		return Claim{}, nil, err
-	}
-	type peer struct{ session, user, team, note string }
-	var peers []peer
-	for rows.Next() {
-		var p peer
-		if err := rows.Scan(&p.session, &p.user, &p.team, &p.note); err != nil {
-			rows.Close()
-			return Claim{}, nil, err
-		}
-		if visible(r, who, who.Workspace, p.user, p.team) {
-			peers = append(peers, p)
-		}
-	}
-	rows.Close()
-	var notes []string
-	for _, p := range peers {
-		res, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO notes (workspace, session, peer, resource) VALUES (?,?,?,?)`,
-			who.Workspace, who.Session, p.session, key)
-		if err != nil {
-			return Claim{}, nil, err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			msg := fmt.Sprintf("session %s already holds %s", p.session, key)
-			if p.note != "" {
-				msg += " (" + p.note + ")"
-			}
-			notes = append(notes, msg)
-		}
 	}
 	notes = append(notes, s.publish(ctx, Event{Kind: "claim", Workspace: who.Workspace, User: who.User, Team: who.Team,
 		Session: who.Session, Client: who.Client, Resource: key, Name: strings.TrimSpace(resource), At: now, Expires: expires})...)
 	return Claim{Resource: key, Session: who.Session, User: who.User, Note: note, Expires: expires}, notes, nil
 }
 
+func (s *Service) overlapNotes(ctx context.Context, who Identity, r Reach, key string, now time.Time) ([]string, error) {
+	held, err := s.store.Claims(ctx, who.Workspace, key, now)
+	if err != nil {
+		return nil, err
+	}
+	held = slices.DeleteFunc(held, func(c ClaimRecord) bool { return c.Holder.Session == who.Session })
+	holders := make([]Identity, len(held))
+	for i, c := range held {
+		holders[i] = c.Holder
+	}
+	seen, err := s.sees(ctx, who, r, holders...)
+	if err != nil {
+		return nil, err
+	}
+	var notes []string
+	for i, c := range held {
+		if !seen[i] {
+			continue
+		}
+		fresh, err := s.store.MarkNoted(ctx, who, c.Holder.Session, key)
+		if err != nil {
+			return nil, err
+		}
+		if !fresh {
+			continue
+		}
+		msg := fmt.Sprintf("session %s already holds %s", c.Holder.Session, key)
+		if c.Note != "" {
+			msg += " (" + c.Note + ")"
+		}
+		notes = append(notes, msg)
+	}
+	channels, err := s.store.OpenChannels(ctx, who.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range channels {
+		if c.Resource != key {
+			continue
+		}
+		if err := s.authorize(ctx, who, r, c); errors.Is(err, ErrNotVisible) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		fresh, err := s.store.MarkNoted(ctx, who, "channel:"+c.ID, key)
+		if err != nil {
+			return nil, err
+		}
+		if fresh {
+			notes = append(notes, fmt.Sprintf("channel %s is open for %s", c.ID, key))
+		}
+	}
+	return notes, nil
+}
+
 func (s *Service) Release(ctx context.Context, who Identity, resource string) ([]string, error) {
 	if _, err := s.reach(ctx, who); err != nil {
 		return nil, err
 	}
-	key, err := ResourceKey(resource)
+	key, err := resourceKey(resource)
 	if err != nil {
 		return nil, err
 	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM claims WHERE workspace=? AND resource=? AND session=?`, who.Workspace, key, who.Session)
+	e := s.event(who, "release", key)
+	released, err := s.store.Release(ctx, who, key, e)
 	if err != nil {
 		return nil, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if !released {
 		return nil, fmt.Errorf("%w: this session holds no claim on %s", ErrNotFound, key)
 	}
-	if err := s.record(ctx, who, "release", key); err != nil {
+	if err := s.audited(ctx, e); err != nil {
 		return nil, err
 	}
 	return s.publish(ctx, Event{Kind: "release", Workspace: who.Workspace, User: who.User, Team: who.Team,
 		Session: who.Session, Client: who.Client, Resource: key, Name: strings.TrimSpace(resource), At: s.now()}), nil
 }
 
-type channelRow struct {
-	Channel
-	workspace, ownerUser, ownerTeam, allowed string
-	sealed                                   bool
+func channelKey(parts ...string) string {
+	h := sha256.New()
+	for _, p := range parts {
+		fmt.Fprintf(h, "%d:%s", len(p), p)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (s *Service) loadChannel(ctx context.Context, id string) (channelRow, error) {
-	var c channelRow
-	var created, closed, sealed int64
-	var kind, reach string
-	err := s.db.QueryRowContext(ctx, `SELECT id, workspace, kind, resource, name, reach, owner_user, owner_team, allowed, created, closed, sealed
-		FROM channels WHERE id=?`, id).Scan(&c.ID, &c.workspace, &kind, &c.Resource, &c.Name, &reach, &c.ownerUser, &c.ownerTeam, &c.allowed, &created, &closed, &sealed)
-	if errors.Is(err, sql.ErrNoRows) {
-		return c, fmt.Errorf("%w: channel %s", ErrNotFound, id)
+func newChannelID() (string, error) {
+	b := make([]byte, 12)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
 	}
-	if err != nil {
-		return c, err
-	}
-	c.Kind, c.Reach, c.Owner = Kind(kind), Reach(reach), c.ownerUser
-	c.Created, c.Closed, c.sealed = time.UnixMilli(created), closed > 0, sealed > 0
-	return c, nil
-}
-
-func channelID(parts ...string) string {
-	h := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
-	return hex.EncodeToString(h[:12])
-}
-
-func (s *Service) OpenChannel(ctx context.Context, who Identity, kind Kind, resource, name, peer string) (Channel, error) {
-	r, err := s.reach(ctx, who)
-	if err != nil {
-		return Channel{}, err
-	}
-	var key, allowed, id string
-	switch kind {
-	case KindResource, KindTask:
-		if key, err = ResourceKey(resource); err != nil {
-			return Channel{}, err
-		}
-		id = channelID(who.Workspace, string(kind), key, string(r), scopeOwner(r, who))
-	case KindTeam:
-		if who.Team == "" || name == "" {
-			return Channel{}, fmt.Errorf("%w: a team channel needs a team and a name", ErrBadInput)
-		}
-		id = channelID(who.Workspace, string(kind), who.Team, name)
-		r = r.narrower(ReachTeam)
-	case KindAnnouncement:
-		id = channelID(who.Workspace, string(kind))
-		r = ReachWorkspace
-	case KindDirect:
-		if peer == "" || peer == who.Session {
-			return Channel{}, fmt.Errorf("%w: a direct channel needs another session", ErrBadInput)
-		}
-		pair := []string{who.Session, peer}
-		sort.Strings(pair)
-		allowed = strings.Join(pair, ",")
-		id = channelID(who.Workspace, string(kind), allowed)
-	default:
-		return Channel{}, fmt.Errorf("%w: unknown channel kind %q", ErrBadInput, kind)
-	}
-	if err := s.touch(ctx, who); err != nil {
-		return Channel{}, err
-	}
-	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO channels (id, workspace, kind, resource, name, reach, owner_user, owner_team, allowed, created)
-		VALUES (?,?,?,?,?,?,?,?,?,?)`, id, who.Workspace, string(kind), key, name, string(r), who.User, who.Team, allowed, s.now().UnixMilli()); err != nil {
-		return Channel{}, err
-	}
-	c, err := s.loadChannel(ctx, id)
-	if err != nil {
-		return Channel{}, err
-	}
-	if c.Closed {
-		return Channel{}, ErrClosed
-	}
-	if err := s.join(ctx, who, c, r); err != nil {
-		return Channel{}, err
-	}
-	if kind == KindAnnouncement {
-		if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO members (channel, session, user)
-			SELECT ?, session, user FROM presence WHERE workspace=? AND seen>?`, id, who.Workspace, s.now().Add(-presenceTTL).UnixMilli()); err != nil {
-			return Channel{}, err
-		}
-	}
-	if err := s.record(ctx, who, "open_channel", id); err != nil {
-		return Channel{}, err
-	}
-	return c.Channel, nil
+	return hex.EncodeToString(b), nil
 }
 
 func scopeOwner(r Reach, who Identity) string {
@@ -423,21 +400,130 @@ func scopeOwner(r Reach, who Identity) string {
 	return ""
 }
 
-func (s *Service) join(ctx context.Context, who Identity, c channelRow, viewer Reach) error {
-	if c.workspace != who.Workspace {
-		return ErrNotVisible
+func (s *Service) OpenChannel(ctx context.Context, who Identity, kind Kind, resource, name, peer string) (Channel, error) {
+	r, err := s.reach(ctx, who)
+	if err != nil {
+		return Channel{}, err
 	}
-	switch {
-	case c.Kind == KindAnnouncement:
-	case c.Kind == KindDirect:
-		if !contains(strings.Split(c.allowed, ","), who.Session) {
-			return ErrNotVisible
+	if len(name) > MaxNameBytes {
+		return Channel{}, fmt.Errorf("%w: channel name is longer than %d bytes", ErrBadInput, MaxNameBytes)
+	}
+	now := s.now()
+	id, err := newChannelID()
+	if err != nil {
+		return Channel{}, err
+	}
+	c := ChannelRecord{ID: id, Workspace: who.Workspace, Kind: kind, Name: name, Reach: r, Owner: who, Created: now, Active: now}
+	enroll := []Identity{who}
+	switch kind {
+	case KindResource, KindTask:
+		if c.Resource, err = resourceKey(resource); err != nil {
+			return Channel{}, err
 		}
-	case !visible(viewer.narrower(c.Reach), who, c.workspace, c.ownerUser, c.ownerTeam):
-		return ErrNotVisible
+		c.Key = channelKey(who.Workspace, string(kind), c.Resource, string(r), scopeOwner(r, who), who.Partition)
+	case KindTeam:
+		if who.Team == "" || name == "" {
+			return Channel{}, fmt.Errorf("%w: a team channel needs a team and a name", ErrBadInput)
+		}
+		if r.narrower(ReachTeam) != ReachTeam {
+			return Channel{}, fmt.Errorf("%w: a team channel needs team reach", ErrNotVisible)
+		}
+		c.Reach = ReachTeam
+		c.Key = channelKey(who.Workspace, string(kind), who.Team, name, who.Partition)
+	case KindAnnouncement:
+		if !s.mayAnnounce(ctx, who, r) {
+			return Channel{}, ErrNotAllowed
+		}
+		c.Reach = ReachWorkspace
+		c.Key = channelKey(who.Workspace, string(kind))
+	case KindDirect:
+		if peer == "" || peer == who.Session || strings.Contains(peer, ",") {
+			return Channel{}, fmt.Errorf("%w: a direct channel needs another session", ErrBadInput)
+		}
+		c.Pair = []string{who.Session, peer}
+		sort.Strings(c.Pair)
+		c.Key = channelKey(who.Workspace, string(kind), c.Pair[0], c.Pair[1])
+		other, live, err := s.store.Session(ctx, who.Workspace, peer, now.Add(-presenceTTL))
+		if err != nil {
+			return Channel{}, err
+		}
+		if live {
+			seen, err := s.sees(ctx, who, r, other)
+			if err != nil {
+				return Channel{}, err
+			}
+			if !seen[0] {
+				return Channel{}, ErrNotVisible
+			}
+			enroll = append(enroll, other)
+		}
+	default:
+		return Channel{}, fmt.Errorf("%w: unknown channel kind %q", ErrBadInput, kind)
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO members (channel, session, user) VALUES (?,?,?)`, c.ID, who.Session, who.User)
-	return err
+	if err := s.screen(ctx, who, kind, c.Reach, isPrivate(c), name); err != nil {
+		return Channel{}, err
+	}
+	if err := s.store.Touch(ctx, who, now); err != nil {
+		return Channel{}, err
+	}
+	e := s.event(who, "open_channel", id)
+	if c, err = s.store.OpenChannel(ctx, c, e); err != nil {
+		return Channel{}, err
+	}
+	e.Target = c.ID
+	if err := s.audited(ctx, e); err != nil {
+		return Channel{}, err
+	}
+	if err := s.authorize(ctx, who, r, c); err != nil {
+		return Channel{}, err
+	}
+	others, err := s.derivedMembers(ctx, who, r, c, now)
+	if err != nil {
+		return Channel{}, err
+	}
+	if err := s.store.Join(ctx, c.Workspace, c.ID, append(enroll, others...), now, nil); err != nil {
+		return Channel{}, err
+	}
+	return c.view(), s.arm(ctx, c, now)
+}
+
+func (s *Service) derivedMembers(ctx context.Context, who Identity, r Reach, c ChannelRecord, now time.Time) ([]Identity, error) {
+	var candidates []Identity
+	switch c.Kind {
+	case KindResource, KindTask:
+		held, err := s.store.Claims(ctx, c.Workspace, c.Resource, now)
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range held {
+			candidates = append(candidates, h.Holder)
+		}
+	case KindAnnouncement:
+		live, err := s.store.Sessions(ctx, c.Workspace, now.Add(-presenceTTL), now)
+		if err != nil {
+			return nil, err
+		}
+		for _, x := range live {
+			candidates = append(candidates, x.Identity)
+		}
+	default:
+		return nil, nil
+	}
+	candidates = slices.DeleteFunc(candidates, func(m Identity) bool { return m.Session == who.Session })
+	if s.broadcast(c) {
+		return candidates, nil
+	}
+	seen, err := s.sees(ctx, who, r.narrower(c.Reach), candidates...)
+	if err != nil {
+		return nil, err
+	}
+	var out []Identity
+	for i, m := range candidates {
+		if seen[i] {
+			out = append(out, m)
+		}
+	}
+	return out, nil
 }
 
 func (s *Service) JoinChannel(ctx context.Context, who Identity, id string) (Channel, error) {
@@ -445,20 +531,25 @@ func (s *Service) JoinChannel(ctx context.Context, who Identity, id string) (Cha
 	if err != nil {
 		return Channel{}, err
 	}
-	c, err := s.loadChannel(ctx, id)
+	c, err := s.store.Channel(ctx, who.Workspace, id)
 	if err != nil {
 		return Channel{}, err
 	}
-	if err := s.join(ctx, who, c, r); err != nil {
+	if err := s.authorize(ctx, who, r, c); err != nil {
 		return Channel{}, err
 	}
-	if err := s.touch(ctx, who); err != nil {
+	now := s.now()
+	if err := s.store.Touch(ctx, who, now); err != nil {
 		return Channel{}, err
 	}
-	if err := s.record(ctx, who, "join_channel", id); err != nil {
+	e := s.event(who, "join_channel", id)
+	if err := s.store.Join(ctx, c.Workspace, id, []Identity{who}, now, &e); err != nil {
 		return Channel{}, err
 	}
-	return c.Channel, nil
+	if err := s.audited(ctx, e); err != nil {
+		return Channel{}, err
+	}
+	return c.view(), s.arm(ctx, c, now)
 }
 
 func (s *Service) ListChannels(ctx context.Context, who Identity) ([]Channel, error) {
@@ -466,73 +557,56 @@ func (s *Service) ListChannels(ctx context.Context, who Identity) ([]Channel, er
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM channels WHERE workspace=? AND closed=0 ORDER BY created, id`, who.Workspace)
+	channels, err := s.store.OpenChannels(ctx, who.Workspace)
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	unread, err := s.unreadMap(ctx, who)
+	unread, err := s.Unread(ctx, who)
 	if err != nil {
 		return nil, err
+	}
+	counts := map[string]int{}
+	for _, u := range unread {
+		counts[u.Channel] = u.Count
 	}
 	var out []Channel
-	for _, id := range ids {
-		c, err := s.loadChannel(ctx, id)
-		if err != nil {
+	for _, c := range channels {
+		if err := s.authorize(ctx, who, r, c); errors.Is(err, ErrNotVisible) {
+			continue
+		} else if err != nil {
 			return nil, err
 		}
-		member, err := s.isMember(ctx, id, who)
-		if err != nil {
-			return nil, err
-		}
-		ok := member
-		if !ok && c.Kind == KindAnnouncement {
-			ok = true
-		} else if !ok && c.Kind != KindDirect {
-			ok = visible(r.narrower(c.Reach), who, c.workspace, c.ownerUser, c.ownerTeam)
-		}
-		if ok {
-			c.Unread = unread[id]
-			out = append(out, c.Channel)
-		}
+		v := c.view()
+		v.Unread = counts[c.ID]
+		out = append(out, v)
 	}
 	return out, nil
 }
 
-func (s *Service) isMember(ctx context.Context, channel string, who Identity) (bool, error) {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM members WHERE channel=? AND session=?`, channel, who.Session).Scan(&n)
-	return n > 0, err
-}
-
-func (s *Service) member(ctx context.Context, who Identity, id string) (channelRow, error) {
-	if _, err := s.reach(ctx, who); err != nil {
-		return channelRow{}, err
-	}
-	c, err := s.loadChannel(ctx, id)
+func (s *Service) member(ctx context.Context, who Identity, id string) (ChannelRecord, MemberRecord, Reach, error) {
+	r, err := s.reach(ctx, who)
 	if err != nil {
-		return c, err
+		return ChannelRecord{}, MemberRecord{}, r, err
 	}
-	if c.workspace != who.Workspace {
-		return c, ErrNotVisible
-	}
-	ok, err := s.isMember(ctx, id, who)
+	c, err := s.store.Channel(ctx, who.Workspace, id)
 	if err != nil {
-		return c, err
+		return c, MemberRecord{}, r, err
+	}
+	m, ok, err := s.store.Member(ctx, who.Workspace, id, who.Session)
+	if err != nil {
+		return c, m, r, err
 	}
 	if !ok {
-		return c, ErrNotMember
+		return c, m, r, ErrNotMember
 	}
-	return c, nil
+	return c, m, r, s.authorize(ctx, who, r, c)
+}
+
+func (s *Service) mayAnnounce(ctx context.Context, who Identity, r Reach) bool {
+	if s.opts.CanAnnounce != nil {
+		return s.opts.CanAnnounce(ctx, who)
+	}
+	return r == ReachWorkspace
 }
 
 func (s *Service) Send(ctx context.Context, who Identity, id string, kind MessageKind, body string) (int64, error) {
@@ -545,343 +619,181 @@ func (s *Service) Send(ctx context.Context, who Identity, id string, kind Messag
 	if len(body) > MaxBodyBytes {
 		return 0, ErrBodyTooLong
 	}
-	c, err := s.member(ctx, who, id)
+	c, _, r, err := s.member(ctx, who, id)
 	if err != nil {
 		return 0, err
 	}
-	if c.Closed {
+	if c.Closed() {
 		return 0, ErrClosed
 	}
-	if c.Kind == KindAnnouncement {
-		r, err := s.reach(ctx, who)
-		if err != nil {
-			return 0, err
-		}
-		allowed := r == ReachWorkspace
-		if s.opts.CanAnnounce != nil {
-			allowed = s.opts.CanAnnounce(ctx, who)
-		}
-		if !allowed {
-			return 0, ErrNotAllowed
-		}
+	if c.Kind == KindAnnouncement && !s.mayAnnounce(ctx, who, r) {
+		return 0, ErrNotAllowed
 	}
 	if err := s.screen(ctx, who, c.Kind, c.Reach, isPrivate(c), body); err != nil {
 		return 0, err
-	}
-	var n int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE channel=?`, id).Scan(&n); err != nil {
-		return 0, err
-	}
-	if n >= MaxChannelMsgs {
-		return 0, ErrChannelFull
 	}
 	sealed, err := s.opts.Sealer.Seal(id, []byte(body))
 	if err != nil {
 		return 0, err
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO messages (channel, session, user, kind, body, at) VALUES (?,?,?,?,?,?)`,
-		id, who.Session, who.User, string(kind), sealed, s.now().UnixMilli())
+	now := s.now()
+	if err := s.store.Touch(ctx, who, now); err != nil {
+		return 0, err
+	}
+	e := s.event(who, "send", id)
+	mid, err := s.store.AppendMessage(ctx, MessageRecord{Workspace: c.Workspace, Channel: id, Author: who, Kind: kind, Body: sealed, At: now}, MaxChannelMsgs, e)
 	if err != nil {
 		return 0, err
 	}
-	if err := s.touch(ctx, who); err != nil {
+	if err := s.audited(ctx, e); err != nil {
 		return 0, err
 	}
-	mid, _ := res.LastInsertId()
-	if err := s.record(ctx, who, "send", id); err != nil {
-		return 0, err
-	}
-	return mid, nil
+	return mid, s.arm(ctx, c, now)
 }
 
 func (s *Service) Read(ctx context.Context, who Identity, id string, all bool) ([]Message, error) {
-	c, err := s.member(ctx, who, id)
+	page, err := s.ReadPage(ctx, who, id, all, 0)
 	if err != nil {
 		return nil, err
 	}
-	if c.sealed {
-		return s.readSegment(ctx, c)
-	}
-	var last int64
-	if err := s.db.QueryRowContext(ctx, `SELECT last_read FROM members WHERE channel=? AND session=?`, id, who.Session).Scan(&last); err != nil {
-		return nil, err
-	}
-	if all || c.Closed {
-		last = 0
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, session, user, kind, body, at FROM messages WHERE channel=? AND id>? ORDER BY id LIMIT ?`,
-		id, last, PageSize)
-	if err != nil {
-		return nil, err
-	}
-	var out []Message
-	var raw [][]byte
-	for rows.Next() {
-		var m Message
-		var kind string
-		var at int64
-		var body []byte
-		if err := rows.Scan(&m.ID, &m.Session, &m.User, &kind, &body, &at); err != nil {
-			rows.Close()
+	out := page.Messages
+	for page.Next > 0 && page.closed {
+		if page, err = s.ReadPage(ctx, who, id, all, page.Next); err != nil {
 			return nil, err
 		}
-		m.Channel, m.Kind, m.At = id, MessageKind(kind), time.UnixMilli(at)
-		out = append(out, m)
-		raw = append(raw, body)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-	for i := range out {
-		plain, err := s.opts.Sealer.Open(id, raw[i])
-		if err != nil {
-			return nil, fmt.Errorf("open message %d: %w", out[i].ID, err)
-		}
-		out[i].Body = string(plain)
-	}
-	if len(out) > 0 && !all && !c.Closed {
-		if _, err := s.db.ExecContext(ctx, `UPDATE members SET last_read=? WHERE channel=? AND session=?`, out[len(out)-1].ID, id, who.Session); err != nil {
-			return nil, err
-		}
+		out = append(out, page.Messages...)
 	}
 	return out, nil
 }
 
-func (s *Service) unreadMap(ctx context.Context, who Identity) (map[string]int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT m.channel, COUNT(x.id) FROM members m
-		JOIN channels c ON c.id=m.channel AND c.closed=0
-		JOIN messages x ON x.channel=m.channel AND x.id>m.last_read AND x.session<>m.session
-		WHERE m.session=? AND c.workspace=? GROUP BY m.channel ORDER BY m.channel`, who.Session, who.Workspace)
+func (s *Service) ReadPage(ctx context.Context, who Identity, id string, all bool, after int64) (Page, error) {
+	c, m, r, err := s.member(ctx, who, id)
+	if err != nil {
+		return Page{}, err
+	}
+	advance := !all && !c.Closed()
+	if advance {
+		after = m.LastRead
+	}
+	records, err := s.messages(ctx, c, after, PageSize+1)
+	if err != nil {
+		return Page{}, err
+	}
+	page := Page{closed: c.Closed()}
+	if len(records) > PageSize {
+		records = records[:PageSize]
+		page.Next = records[PageSize-1].ID
+	}
+	if len(records) == 0 {
+		return page, nil
+	}
+	seen, err := s.seesMessages(ctx, who, r, c, records)
+	if err != nil {
+		return Page{}, err
+	}
+	for i, x := range records {
+		if !seen[i] {
+			page.Withheld++
+			continue
+		}
+		page.Messages = append(page.Messages, Message{ID: x.ID, Channel: id, Session: x.Author.Session, User: x.Author.User,
+			Kind: x.Kind, Body: string(x.Body), At: x.At, Author: x.Author})
+	}
+	if len(page.Messages) > 0 {
+		page.Notice = MessageNotice
+	}
+	if advance {
+		if err := s.store.MarkRead(ctx, c.Workspace, id, who.Session, records[len(records)-1].ID); err != nil {
+			return Page{}, err
+		}
+	}
+	return page, nil
+}
+
+func (s *Service) seesMessages(ctx context.Context, who Identity, r Reach, c ChannelRecord, records []MessageRecord) ([]bool, error) {
+	out := make([]bool, len(records))
+	var others []Identity
+	var at []int
+	for i, x := range records {
+		if x.Author.Session == who.Session || s.broadcast(c) {
+			out[i] = true
+			continue
+		}
+		others, at = append(others, x.Author), append(at, i)
+	}
+	limit := r.narrower(c.Reach)
+	if c.Kind == KindDirect {
+		limit = r
+	}
+	seen, err := s.sees(ctx, who, limit, others...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := map[string]int{}
-	for rows.Next() {
-		var ch string
-		var n int
-		if err := rows.Scan(&ch, &n); err != nil {
+	for j, i := range at {
+		out[i] = seen[j]
+	}
+	return out, nil
+}
+
+func (s *Service) messages(ctx context.Context, c ChannelRecord, after int64, limit int) ([]MessageRecord, error) {
+	if c.Sealed {
+		entries, err := s.openSegment(ctx, c)
+		if err != nil {
 			return nil, err
 		}
-		out[ch] = n
+		entries = slices.DeleteFunc(entries, func(m MessageRecord) bool { return m.ID <= after })
+		return entries[:min(len(entries), limit)], nil
 	}
-	return out, rows.Err()
+	records, err := s.store.Messages(ctx, c.Workspace, c.ID, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	for i := range records {
+		plain, err := s.opts.Sealer.Open(c.ID, records[i].Body)
+		if err != nil {
+			return nil, fmt.Errorf("open message %d: %w", records[i].ID, err)
+		}
+		records[i].Body = plain
+	}
+	return records, nil
 }
 
 func (s *Service) Unread(ctx context.Context, who Identity) ([]Unread, error) {
-	m, err := s.unreadMap(ctx, who)
+	r, err := s.reach(ctx, who)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Unread, 0, len(m))
-	for ch, n := range m {
-		out = append(out, Unread{Channel: ch, Count: n})
+	rows, err := s.store.Unread(ctx, who.Workspace, who.Session)
+	if err != nil {
+		return nil, err
+	}
+	allowed, counts := map[string]bool{}, map[string]int{}
+	for _, u := range rows {
+		id := u.Channel.ID
+		ok, checked := allowed[id]
+		if !checked {
+			err := s.authorize(ctx, who, r, u.Channel)
+			if err != nil && !errors.Is(err, ErrNotVisible) {
+				return nil, err
+			}
+			ok = err == nil
+			allowed[id] = ok
+		}
+		if !ok {
+			continue
+		}
+		seen, err := s.seesMessages(ctx, who, r, u.Channel, []MessageRecord{{Author: u.Author}})
+		if err != nil {
+			return nil, err
+		}
+		if seen[0] {
+			counts[id] += u.Count
+		}
+	}
+	out := make([]Unread, 0, len(counts))
+	for id, n := range counts {
+		out = append(out, Unread{Channel: id, Count: n})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Channel < out[j].Channel })
 	return out, nil
-}
-
-type CloseInput struct {
-	Decisions  []string
-	Handoffs   []string
-	Unanswered []string
-}
-
-func (s *Service) CloseChannel(ctx context.Context, who Identity, id string, in CloseInput) error {
-	c, err := s.member(ctx, who, id)
-	if err != nil {
-		return err
-	}
-	if c.Closed {
-		return ErrClosed
-	}
-	texts := append(append(append([]string{}, in.Decisions...), in.Handoffs...), in.Unanswered...)
-	if err := s.screen(ctx, who, c.Kind, c.Reach, isPrivate(c), texts...); err != nil {
-		return err
-	}
-	var claims []string
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT resource FROM claims WHERE workspace=? AND session IN (SELECT session FROM members WHERE channel=?) ORDER BY resource`, who.Workspace, id)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var r string
-		if err := rows.Scan(&r); err != nil {
-			rows.Close()
-			return err
-		}
-		claims = append(claims, r)
-	}
-	rows.Close()
-	if s.opts.Feed != nil {
-		sum := Summary{Channel: id, Kind: c.Kind, Resource: c.Resource, Reach: c.Reach, Workspace: c.workspace,
-			Decisions: in.Decisions, Handoffs: in.Handoffs, Unanswered: in.Unanswered, Claims: claims}
-		if err := s.opts.Feed.Promote(ctx, sum); err != nil {
-			return fmt.Errorf("promote summary: %w", err)
-		}
-	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE channels SET closed=? WHERE id=?`, s.now().UnixMilli(), id); err != nil {
-		return err
-	}
-	if err := s.record(ctx, who, "close_channel", id); err != nil {
-		return err
-	}
-	return s.sealDue(ctx)
-}
-
-type segmentEntry struct {
-	ID      int64       `json:"id"`
-	Session string      `json:"s"`
-	User    string      `json:"u"`
-	Kind    MessageKind `json:"k"`
-	Body    string      `json:"b"`
-	At      int64       `json:"t"`
-}
-
-func (s *Service) sealDue(ctx context.Context) error {
-	cutoff := s.now().Add(-s.opts.HotAfterClose).UnixMilli()
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM channels WHERE closed>0 AND closed<=? AND sealed=0 ORDER BY id`, cutoff)
-	if err != nil {
-		return err
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	for _, id := range ids {
-		if err := s.seal(ctx, id); err != nil {
-			return fmt.Errorf("seal channel %s: %w", id, err)
-		}
-	}
-	return nil
-}
-
-func (s *Service) seal(ctx context.Context, id string) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, session, user, kind, body, at FROM messages WHERE channel=? ORDER BY id`, id)
-	if err != nil {
-		return err
-	}
-	var entries []segmentEntry
-	var raw [][]byte
-	for rows.Next() {
-		var e segmentEntry
-		var kind string
-		var body []byte
-		if err := rows.Scan(&e.ID, &e.Session, &e.User, &kind, &body, &e.At); err != nil {
-			rows.Close()
-			return err
-		}
-		e.Kind = MessageKind(kind)
-		entries = append(entries, e)
-		raw = append(raw, body)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-	for i := range entries {
-		plain, err := s.opts.Sealer.Open(id, raw[i])
-		if err != nil {
-			return err
-		}
-		entries[i].Body = string(plain)
-	}
-	encoded, err := json.Marshal(entries)
-	if err != nil {
-		return err
-	}
-	var packed bytes.Buffer
-	zw := gzip.NewWriter(&packed)
-	if _, err := zw.Write(encoded); err != nil {
-		return err
-	}
-	if err := zw.Close(); err != nil {
-		return err
-	}
-	sealed, err := s.opts.Sealer.Seal(id, packed.Bytes())
-	if err != nil {
-		return err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO segments (channel, body, count) VALUES (?,?,?)`, id, sealed, len(entries)); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE channel=?`, id); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE channels SET sealed=1 WHERE id=?`, id); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func (s *Service) readSegment(ctx context.Context, c channelRow) ([]Message, error) {
-	var sealed []byte
-	if err := s.db.QueryRowContext(ctx, `SELECT body FROM segments WHERE channel=?`, c.ID).Scan(&sealed); err != nil {
-		return nil, err
-	}
-	packed, err := s.opts.Sealer.Open(c.ID, sealed)
-	if err != nil {
-		return nil, err
-	}
-	zr, err := gzip.NewReader(bytes.NewReader(packed))
-	if err != nil {
-		return nil, err
-	}
-	encoded, err := io.ReadAll(zr)
-	if err != nil {
-		return nil, err
-	}
-	var entries []segmentEntry
-	if err := json.Unmarshal(encoded, &entries); err != nil {
-		return nil, err
-	}
-	out := make([]Message, 0, len(entries))
-	for _, e := range entries {
-		out = append(out, Message{ID: e.ID, Channel: c.ID, Session: e.Session, User: e.User, Kind: e.Kind, Body: e.Body, At: time.UnixMilli(e.At)})
-	}
-	return out, nil
-}
-
-func (s *Service) Erase(ctx context.Context, who Identity, id string) error {
-	c, err := s.member(ctx, who, id)
-	if err != nil {
-		return err
-	}
-	if !c.Closed {
-		return fmt.Errorf("%w: only a closed channel can be erased", ErrBadInput)
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM messages WHERE channel=?`, `DELETE FROM segments WHERE channel=?`, `DELETE FROM members WHERE channel=?`, `DELETE FROM channels WHERE id=?`} {
-		if _, err := tx.ExecContext(ctx, q, id); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	return s.record(ctx, who, "erase_channel", id)
-}
-
-func (s *Service) AuditCount(ctx context.Context, workspace string) (int, error) {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit WHERE workspace=?`, workspace).Scan(&n)
-	return n, err
 }

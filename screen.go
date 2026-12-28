@@ -158,7 +158,7 @@ func (s *Service) screen(ctx context.Context, who Identity, kind Kind, reach Rea
 	return &ScreenError{Findings: findings}
 }
 
-func isPrivate(c channelRow) bool {
+func isPrivate(c ChannelRecord) bool {
 	if c.Kind == KindAnnouncement {
 		return false
 	}

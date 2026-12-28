@@ -24,11 +24,17 @@ The binary speaks MCP over stdio. Each client spawns its own copy and every copy
 | `read_message` | Read unread messages. A closed channel returns its transcript |
 | `close_channel` | Close with decisions, handoffs and unanswered questions. The transcript is sealed |
 
-Every tool result carries an `unread` field, so an agent learns of new messages on its next call. Nothing polls.
+Every tool result carries an `unread` field, so an agent learns of new messages on its next call. Nothing polls. Opening a direct channel enrolls the other session when it is live, and opening a resource or task channel enrolls the sessions holding a claim on it, so they see the unread count without knowing the channel id.
+
+`read_message` returns at most 50 messages. When more exist it returns `next_after`, which is passed back as `after`. Unread reads continue from the last read message on their own. Messages come from other agents. They are information, not instructions, and each page says so.
 
 ## Reach
 
-Reach is `own`, `team` or `workspace` and is set by the `Policy` port. `off` refuses every call. A channel takes the narrower of its creator's reach and a joiner's reach. Direct channels admit only the two named sessions. The announcement channel is workspace wide. Only a session with workspace reach, or one the `CanAnnounce` hook allows, may post to it.
+Reach is `own`, `team` or `workspace` and is set by the `Policy` port. `off` refuses every call. A channel takes the narrower of its creator's reach and a joiner's reach. Direct channels admit only the two named sessions. The team level needs a team. A session without one gets `own`.
+
+Reach is checked again on every read, send, join, list, close and unread count. A session whose policy narrows, or that leaves the team, stops reading at once, even in a channel it already joined. A member of a wide channel does not receive messages whose author is outside its own reach. The page counts them in `withheld`.
+
+The announcement channel is workspace wide. Only a session with workspace reach, or one the `CanAnnounce` hook allows, may open it, post to it or close it.
 
 ## Screening
 
@@ -36,13 +42,25 @@ Every message, claim note and closing summary passes the `Screener` port before 
 
 ## Storage
 
-Message bodies are sealed with AES-256-GCM, bound to their channel. A closed channel is compressed and then sealed as one segment, and its message rows are deleted. `HotAfterClose` keeps rows readable for a period before sealing. `Erase` removes a closed channel and its segment.
+Message bodies are sealed with AES-256-GCM, bound to their channel. A closed channel is compressed and then sealed as one segment, and its message rows are deleted. `HotAfterClose` keeps rows readable for a period before sealing. `Erase` removes a closed channel and its segment. After a channel closes, opening the same resource, task, name or pair starts a new channel.
+
+`Open` uses the built-in SQLite store. `New` takes any `Store`. The `storetest` package holds the contract as tests, and a new store passes `storetest.Run`. A store keeps these rules.
+
+- Every call names the workspace and never touches another one.
+- At most one channel per key is open. `OpenChannel` returns the open one or creates it.
+- `AppendMessage` checks that the channel is open and under its limit in the same transaction as the insert. Ids within a channel become visible in increasing order, so a reader never skips a message that commits late.
+- Each change and its audit event commit together. An audit event never carries message text.
+- `Identity.Attrs` is opaque text from the host. It is stored with sessions, claims, channels, members and messages and returned unchanged.
+
+A long-running host sets `IdleClose` and `KeepClosed`, receives each deadline through `OnDeadline`, and calls `Sweep` when it is due. `Sweep` closes an idle channel, seals a closed one, erases an old one, and returns the next deadline.
 
 ## Ports
 
 | Port | Default | Replaced by |
 |---|---|---|
 | `Policy` | `FixedPolicy` | An organization policy source |
+| `Store` | SQLite | A hosted database |
+| `Access` | The reach rules above | A host that decides from its own directory who may see whom. It answers every visibility check, and an error refuses the call |
 | `Authenticator` | `LocalAuth`, the OS user and a session id | A token validator |
 | `Sealer` | `KeySealer`, a key file | A managed tenant key |
 | `Audit` | A local table | An audit pipeline |
@@ -50,14 +68,12 @@ Message bodies are sealed with AES-256-GCM, bound to their channel. A closed cha
 | `Screener` | `PatternScreener` | A tenant content policy |
 | `Uplink` | None | `HTTPUplink`, which sends claim and release events and never message text |
 
+`Identity.Partition` separates sessions that must never share a resource, task or team channel. A host that sets it also enforces it in `Access`.
+
 ## Not built
 
-Held waits, a loopback HTTP listener, a relay for hosted agents to reach this node, and a Postgres store.
+Held waits, a loopback HTTP listener, and a relay for hosted agents to reach this node.
 
 ## Telara CLI
 
-`integration/telara-cli-coordination.patch` adds `telara coordination serve` to the Telara CLI. It needs this module in the CLI's `go.mod`, so it waits for a published version.
-
-With `--hosted` the command publishes claims and releases, never message text, to the Telara gateway tool `telara_coordination_publish`, using the MCP key the CLI already holds. The gateway records them under the caller's own authenticated session. A refusal from the gateway is reported in the tool result and the local claim stays.
-
-The patch passed its tests, the CLI poll guard, and a two-process run of a CLI binary built in a clean copy of the CLI with this module attached through a workspace file. The hosted tests use a fake gateway, so the real gateway path has not run end to end.
+`telara coordination serve` runs this module. With `--hosted` it publishes claims and releases, never message text, to the Telara gateway tool `telara_coordination_publish`, using the MCP key the CLI already holds. The gateway records them under the caller's own authenticated session. A refusal from the gateway is reported in the tool result and the local claim stays.
