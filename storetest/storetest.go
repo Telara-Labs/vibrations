@@ -20,6 +20,7 @@ type Fixture struct {
 	Body           func(channel, text string) []byte
 	NoClaimNotes   bool
 	NoSegments     bool
+	Attrs          func(session string) string
 }
 
 var start = time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC)
@@ -68,7 +69,11 @@ func (s *suite) want(cond bool, format string, args ...any) {
 }
 
 func (s *suite) who(session string) coordination.Identity {
-	return coordination.Identity{Workspace: s.Workspace, User: "user-" + session, Team: "team", Session: session, Client: "test", Attrs: "attrs-" + session}
+	attrs := "attrs-" + session
+	if s.Attrs != nil {
+		attrs = s.Attrs(session)
+	}
+	return coordination.Identity{Workspace: s.Workspace, User: "user-" + session, Team: "team", Session: session, Client: "test", Attrs: attrs}
 }
 
 func (s *suite) event(who coordination.Identity, action, target string) coordination.AuditEvent {
