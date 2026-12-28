@@ -47,6 +47,58 @@ func Tools() []Tool {
 	}
 }
 
+var remoteTools = map[string]bool{"session_list": true, "open_channel": true, "join_channel": true, "list_channels": true,
+	"write_message": true, "read_message": true, "close_channel": true}
+
+func (s *Service) Tools() []Tool {
+	tools := Tools()
+	if s.opts.Remote == nil {
+		return tools
+	}
+	for _, t := range tools {
+		if remoteTools[t.Name] {
+			t.InputSchema["properties"].(map[string]any)["hosted"] = map[string]any{"type": "boolean",
+				"description": "Use the hosted service instead of this machine. The text you send leaves this machine. Pass it on every call for a hosted channel."}
+		}
+	}
+	return tools
+}
+
+func (s *Service) remote(ctx context.Context, who Identity, name string, args map[string]any) (Result, error) {
+	if s.opts.Remote == nil {
+		return Result{}, fmt.Errorf("%w: no hosted service is configured", ErrBadInput)
+	}
+	if !remoteTools[name] {
+		return Result{}, fmt.Errorf("%w: %s does not take hosted", ErrBadInput, name)
+	}
+	r, err := s.reach(ctx, who)
+	if err != nil {
+		return Result{}, err
+	}
+	in, err := closeInput(args)
+	if err != nil {
+		return Result{}, err
+	}
+	texts := append(append(append([]string{argStr(args, "body"), argStr(args, "name")}, in.Decisions...), in.Handoffs...), in.Unanswered...)
+	if err := s.screen(ctx, who, KindResource, r, false, texts...); err != nil {
+		return Result{}, err
+	}
+	forward := make(map[string]any, len(args))
+	for k, v := range args {
+		if k != "hosted" {
+			forward[k] = v
+		}
+	}
+	if err := s.record(ctx, who, "hosted_"+name, argStr(args, "channel_id")); err != nil {
+		return Result{}, err
+	}
+	text, err := s.opts.Remote.Call(ctx, name, forward)
+	if err != nil {
+		return Result{}, fmt.Errorf("hosted service: %w", err)
+	}
+	return Result{Data: text}, nil
+}
+
 func argStr(a map[string]any, k string) string {
 	v, _ := a[k].(string)
 	return v
@@ -96,6 +148,15 @@ func argInt(a map[string]any, k string) int {
 func (s *Service) Call(ctx context.Context, who Identity, name string, args map[string]any) (Result, error) {
 	var res Result
 	var err error
+	if raw, given := args["hosted"]; given {
+		hosted, ok := raw.(bool)
+		if !ok {
+			return res, fmt.Errorf("%w: hosted must be true or false", ErrBadInput)
+		}
+		if hosted {
+			return s.remote(ctx, who, name, args)
+		}
+	}
 	switch name {
 	case "session_list":
 		res.Data, err = s.SessionList(ctx, who, argStr(args, "resource"))
@@ -114,7 +175,16 @@ func (s *Service) Call(ctx context.Context, who Identity, name string, args map[
 	case "write_message":
 		var id int64
 		id, err = s.Send(ctx, who, argStr(args, "channel_id"), MessageKind(argStr(args, "kind")), argStr(args, "body"))
-		res.Data = map[string]int64{"message_id": id}
+		if err == nil {
+			readers, others, aerr := s.Audience(ctx, who, argStr(args, "channel_id"))
+			sent := map[string]any{"message_id": id}
+			if aerr == nil {
+				sent["readers"], sent["other_members"] = readers, others
+			} else {
+				res.Notes = append(res.Notes, "the message was sent, but who can read it could not be checked")
+			}
+			res.Data = sent
+		}
 	case "read_message":
 		all, _ := args["all"].(bool)
 		res.Data, err = s.ReadPage(ctx, who, argStr(args, "channel_id"), all, int64(argInt(args, "after")))

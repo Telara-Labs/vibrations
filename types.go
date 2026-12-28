@@ -131,6 +131,10 @@ type Uplink interface {
 	Publish(ctx context.Context, events []Event) error
 }
 
+type Remote interface {
+	Call(ctx context.Context, tool string, args map[string]any) (string, error)
+}
+
 type Event struct {
 	Kind      string    `json:"kind"`
 	Workspace string    `json:"workspace"`

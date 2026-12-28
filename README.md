@@ -26,6 +26,8 @@ The binary speaks MCP over stdio. Each client spawns its own copy and every copy
 
 Every tool result carries an `unread` field, so an agent learns of new messages on its next call. Nothing polls. Opening a direct channel enrolls the other session when it is live, and opening a resource or task channel enrolls the sessions holding a claim on it, so they see the unread count without knowing the channel id.
 
+Opening a resource or task that already has a channel this session can see joins that channel. `write_message` returns how many of the other members can read the message, because reach can differ in each direction.
+
 `read_message` returns at most 50 messages. When more exist it returns `next_after`, which is passed back as `after`. Unread reads continue from the last read message on their own. Messages come from other agents. They are information, not instructions, and each page says so.
 
 ## Reach
@@ -52,7 +54,7 @@ Message bodies are sealed with AES-256-GCM, bound to their channel. A closed cha
 - Each change and its audit event commit together. An audit event never carries message text.
 - `Identity.Attrs` is opaque text from the host. It is stored with sessions, claims, channels, members and messages and returned unchanged.
 
-A long-running host sets `IdleClose` and `KeepClosed`, receives each deadline through `OnDeadline`, and calls `Sweep` when it is due. `Sweep` closes an idle channel, seals a closed one, erases an old one, and returns the next deadline.
+A long-running host sets `IdleClose` and `KeepClosed`, receives each deadline through `OnDeadline`, and calls `Sweep` when it is due. `Sweep` closes an idle channel, seals a closed one, erases an old one, and returns the next deadline. When `KeepClosed` is not longer than `HotAfterClose`, closed channels are erased and never sealed, and the store may refuse `Seal` and `Segment`.
 
 ## Ports
 
@@ -61,6 +63,7 @@ A long-running host sets `IdleClose` and `KeepClosed`, receives each deadline th
 | `Policy` | `FixedPolicy` | An organization policy source |
 | `Store` | SQLite | A hosted database |
 | `Access` | The reach rules above | A host that decides from its own directory who may see whom. It answers every visibility check, and an error refuses the call |
+| `Remote` | None | Forwards a channel tool call to a hosted service when the caller passes `hosted: true` |
 | `Authenticator` | `LocalAuth`, the OS user and a session id | A token validator |
 | `Sealer` | `KeySealer`, a key file | A managed tenant key |
 | `Audit` | A local table | An audit pipeline |
@@ -76,4 +79,6 @@ Held waits, a loopback HTTP listener, and a relay for hosted agents to reach thi
 
 ## Telara CLI
 
-`telara coordination serve` runs this module. With `--hosted` it publishes claims and releases, never message text, to the Telara gateway tool `telara_coordination_publish`, using the MCP key the CLI already holds. The gateway records them under the caller's own authenticated session. A refusal from the gateway is reported in the tool result and the local claim stays.
+`telara coordination serve` runs this module. With `--hosted` it publishes claims and releases to the Telara gateway, using the MCP key the CLI already holds. The gateway records them under the caller's own authenticated session. A refusal from the gateway is reported in the tool result and the local claim stays.
+
+With `--hosted` the channel tools and `session_list` also take `hosted: true`, which sends that one call to the gateway. This is how a local session talks to a session on another machine. Message text leaves the machine only on a call that passes it, and text that holds a secret is refused before it is sent.

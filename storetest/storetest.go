@@ -2,6 +2,7 @@ package storetest
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"slices"
@@ -17,6 +18,8 @@ type Fixture struct {
 	Workspace      string
 	OtherWorkspace string
 	Body           func(channel, text string) []byte
+	NoClaimNotes   bool
+	NoSegments     bool
 }
 
 var start = time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC)
@@ -25,7 +28,6 @@ type suite struct {
 	Fixture
 	t   *testing.T
 	ctx context.Context
-	n   int
 }
 
 func Run(t *testing.T, open func(t *testing.T) Fixture) {
@@ -41,6 +43,14 @@ func Run(t *testing.T, open func(t *testing.T) Fixture) {
 			test(&suite{Fixture: open(t), t: t, ctx: context.Background()})
 		})
 	}
+}
+
+func newID(t *testing.T) string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
 }
 
 func (s *suite) ok(err error) {
@@ -67,9 +77,8 @@ func (s *suite) event(who coordination.Identity, action, target string) coordina
 
 func (s *suite) open(owner coordination.Identity, key string) coordination.ChannelRecord {
 	s.t.Helper()
-	s.n++
 	c, err := s.Store.OpenChannel(s.ctx, coordination.ChannelRecord{
-		ID: fmt.Sprintf("%s-%d-%d", key, s.n, time.Now().UnixNano()), Key: key, Workspace: s.Workspace, Kind: coordination.KindResource, Resource: "ticket:T-1",
+		ID: newID(s.t), Key: key, Workspace: s.Workspace, Kind: coordination.KindResource, Resource: "ticket:T-1",
 		Name: "name", Reach: coordination.ReachTeam, Owner: owner, Created: start, Active: start,
 	}, s.event(owner, "open_channel", ""))
 	s.ok(err)
@@ -92,11 +101,14 @@ func (s *suite) presence() {
 	_, live, err = s.Store.Session(s.ctx, s.Workspace, "missing", start.Add(-time.Minute))
 	s.ok(err)
 	s.want(!live, "a missing session is live")
-	claim := coordination.ClaimRecord{Holder: a, Resource: "ticket:T-1", Note: "editing", Expires: start.Add(time.Hour)}
+	claim := coordination.ClaimRecord{Holder: a, Resource: "ticket:T-1", Expires: start.Add(time.Hour)}
+	if !s.NoClaimNotes {
+		claim.Note = "editing"
+	}
 	s.ok(s.Store.Claim(s.ctx, claim, start, s.event(a, "claim", claim.Resource)))
 	held, err := s.Store.Claims(s.ctx, s.Workspace, claim.Resource, start)
 	s.ok(err)
-	s.want(len(held) == 1 && held[0].Holder.Session == "a" && held[0].Holder.Attrs == a.Attrs, "claims = %+v", held)
+	s.want(len(held) == 1 && held[0].Note == claim.Note && held[0].Holder.Session == "a" && held[0].Holder.Attrs == a.Attrs, "claims = %+v", held)
 	sessions, err := s.Store.Sessions(s.ctx, s.Workspace, start.Add(-time.Minute), start)
 	s.ok(err)
 	s.want(len(sessions) == 2, "sessions = %+v", sessions)
@@ -132,7 +144,7 @@ func (s *suite) channels() {
 	s.want(len(open) == 1 && open[0].ID == next.ID, "open channels = %+v", open)
 	err = s.Store.Join(s.ctx, s.Workspace, first.ID, []coordination.Identity{b}, start, nil)
 	s.want(errors.Is(err, coordination.ErrClosed), "join after close = %v", err)
-	_, err = s.Store.Channel(s.ctx, s.Workspace, "missing")
+	_, err = s.Store.Channel(s.ctx, s.Workspace, newID(s.t))
 	s.want(errors.Is(err, coordination.ErrNotFound), "missing channel = %v", err)
 }
 
@@ -212,6 +224,10 @@ func (s *suite) lifecycle() {
 	s.want(errors.Is(err, coordination.ErrClosed), "second close = %v", err)
 	_, err = s.send(c, a, "late", 10)
 	s.want(errors.Is(err, coordination.ErrClosed), "send after close = %v", err)
+	if s.NoSegments {
+		s.erased(c)
+		return
+	}
 	segment := coordination.Segment{Body: s.Body(c.ID, "segment\x00\xff"), Count: 1}
 	s.ok(s.Store.Seal(s.ctx, s.Workspace, c.ID, segment))
 	s.ok(s.Store.Seal(s.ctx, s.Workspace, c.ID, coordination.Segment{Body: s.Body(c.ID, "empty")}))
@@ -224,11 +240,19 @@ func (s *suite) lifecycle() {
 	rows, err := s.Store.Messages(s.ctx, s.Workspace, c.ID, 0, 10)
 	s.ok(err)
 	s.want(len(rows) == 0, "messages after seal = %+v", rows)
-	s.ok(s.Store.Erase(s.ctx, s.Workspace, c.ID, s.event(a, "erase_channel", c.ID)))
-	_, err = s.Store.Channel(s.ctx, s.Workspace, c.ID)
-	s.want(errors.Is(err, coordination.ErrNotFound), "channel after erase = %v", err)
+	s.erased(c)
 	_, err = s.Store.Segment(s.ctx, s.Workspace, c.ID)
 	s.want(err != nil, "the segment survived erase")
+}
+
+func (s *suite) erased(c coordination.ChannelRecord) {
+	s.t.Helper()
+	s.ok(s.Store.Erase(s.ctx, s.Workspace, c.ID, s.event(c.Owner, "erase_channel", c.ID)))
+	_, err := s.Store.Channel(s.ctx, s.Workspace, c.ID)
+	s.want(errors.Is(err, coordination.ErrNotFound), "channel after erase = %v", err)
+	rows, err := s.Store.Messages(s.ctx, s.Workspace, c.ID, 0, 10)
+	s.ok(err)
+	s.want(len(rows) == 0, "messages after erase = %+v", rows)
 }
 
 func (s *suite) isolation() {

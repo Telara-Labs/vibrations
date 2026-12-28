@@ -24,12 +24,15 @@ type Options struct {
 	Audit         Audit
 	Feed          Feed
 	Uplink        Uplink
+	Remote        Remote
 	Screener      Screener
+	ResourceKey   func(raw string) (string, error)
 	CanAnnounce   func(ctx context.Context, who Identity) bool
 	OnDeadline    func(ctx context.Context, workspace, channel string, at time.Time) error
 	HotAfterClose time.Duration
 	IdleClose     time.Duration
 	KeepClosed    time.Duration
+	PresenceTTL   time.Duration
 	Clock         func() time.Time
 }
 
@@ -76,6 +79,12 @@ func New(store Store, opts Options) (*Service, error) {
 	}
 	if opts.Screener == nil {
 		opts.Screener = &PatternScreener{}
+	}
+	if opts.ResourceKey == nil {
+		opts.ResourceKey = ResourceKey
+	}
+	if opts.PresenceTTL <= 0 {
+		opts.PresenceTTL = presenceTTL
 	}
 	return &Service{store: store, opts: opts}, nil
 }
@@ -206,11 +215,11 @@ func (s *Service) publish(ctx context.Context, e Event) []string {
 	return nil
 }
 
-func resourceKey(raw string) (string, error) {
+func (s *Service) resourceKey(raw string) (string, error) {
 	if len(raw) > MaxResource {
 		return "", fmt.Errorf("%w: resource is longer than %d bytes", ErrBadInput, MaxResource)
 	}
-	return ResourceKey(raw)
+	return s.opts.ResourceKey(raw)
 }
 
 func (s *Service) SessionList(ctx context.Context, who Identity, resource string) ([]Session, error) {
@@ -220,7 +229,7 @@ func (s *Service) SessionList(ctx context.Context, who Identity, resource string
 	}
 	key := ""
 	if resource != "" {
-		if key, err = resourceKey(resource); err != nil {
+		if key, err = s.resourceKey(resource); err != nil {
 			return nil, err
 		}
 	}
@@ -228,7 +237,7 @@ func (s *Service) SessionList(ctx context.Context, who Identity, resource string
 	if err := s.store.Touch(ctx, who, now); err != nil {
 		return nil, err
 	}
-	live, err := s.store.Sessions(ctx, who.Workspace, now.Add(-presenceTTL), now)
+	live, err := s.store.Sessions(ctx, who.Workspace, now.Add(-s.opts.PresenceTTL), now)
 	if err != nil {
 		return nil, err
 	}
@@ -258,7 +267,7 @@ func (s *Service) Claim(ctx context.Context, who Identity, resource, note string
 	if err != nil {
 		return Claim{}, nil, err
 	}
-	key, err := resourceKey(resource)
+	key, err := s.resourceKey(resource)
 	if err != nil {
 		return Claim{}, nil, err
 	}
@@ -355,7 +364,7 @@ func (s *Service) Release(ctx context.Context, who Identity, resource string) ([
 	if _, err := s.reach(ctx, who); err != nil {
 		return nil, err
 	}
-	key, err := resourceKey(resource)
+	key, err := s.resourceKey(resource)
 	if err != nil {
 		return nil, err
 	}
@@ -383,11 +392,12 @@ func channelKey(parts ...string) string {
 }
 
 func newChannelID() (string, error) {
-	b := make([]byte, 12)
+	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(b), nil
+	b[6], b[8] = b[6]&0x0f|0x40, b[8]&0x3f|0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:]), nil
 }
 
 func scopeOwner(r Reach, who Identity) string {
@@ -417,7 +427,7 @@ func (s *Service) OpenChannel(ctx context.Context, who Identity, kind Kind, reso
 	enroll := []Identity{who}
 	switch kind {
 	case KindResource, KindTask:
-		if c.Resource, err = resourceKey(resource); err != nil {
+		if c.Resource, err = s.resourceKey(resource); err != nil {
 			return Channel{}, err
 		}
 		c.Key = channelKey(who.Workspace, string(kind), c.Resource, string(r), scopeOwner(r, who), who.Partition)
@@ -443,7 +453,7 @@ func (s *Service) OpenChannel(ctx context.Context, who Identity, kind Kind, reso
 		c.Pair = []string{who.Session, peer}
 		sort.Strings(c.Pair)
 		c.Key = channelKey(who.Workspace, string(kind), c.Pair[0], c.Pair[1])
-		other, live, err := s.store.Session(ctx, who.Workspace, peer, now.Add(-presenceTTL))
+		other, live, err := s.store.Session(ctx, who.Workspace, peer, now.Add(-s.opts.PresenceTTL))
 		if err != nil {
 			return Channel{}, err
 		}
@@ -452,7 +462,11 @@ func (s *Service) OpenChannel(ctx context.Context, who Identity, kind Kind, reso
 			if err != nil {
 				return Channel{}, err
 			}
-			if !seen[0] {
+			heard, err := s.hears(ctx, other, who)
+			if err != nil {
+				return Channel{}, err
+			}
+			if !seen[0] || !heard {
 				return Channel{}, ErrNotVisible
 			}
 			enroll = append(enroll, other)
@@ -462,6 +476,15 @@ func (s *Service) OpenChannel(ctx context.Context, who Identity, kind Kind, reso
 	}
 	if err := s.screen(ctx, who, kind, c.Reach, isPrivate(c), name); err != nil {
 		return Channel{}, err
+	}
+	if c.Resource != "" {
+		existing, err := s.onResource(ctx, who, r, c)
+		if err != nil {
+			return Channel{}, err
+		}
+		if existing != "" {
+			return s.JoinChannel(ctx, who, existing)
+		}
 	}
 	if err := s.store.Touch(ctx, who, now); err != nil {
 		return Channel{}, err
@@ -487,6 +510,65 @@ func (s *Service) OpenChannel(ctx context.Context, who Identity, kind Kind, reso
 	return c.view(), s.arm(ctx, c, now)
 }
 
+func (s *Service) onResource(ctx context.Context, who Identity, r Reach, want ChannelRecord) (string, error) {
+	open, err := s.store.OpenChannels(ctx, who.Workspace)
+	if err != nil {
+		return "", err
+	}
+	for _, c := range open {
+		if c.Kind != want.Kind || c.Resource != want.Resource || c.Key == want.Key {
+			continue
+		}
+		err := s.authorize(ctx, who, r, c)
+		if err == nil {
+			return c.ID, nil
+		}
+		if !errors.Is(err, ErrNotVisible) {
+			return "", err
+		}
+	}
+	return "", nil
+}
+
+func (s *Service) hears(ctx context.Context, listener, speaker Identity) (bool, error) {
+	r, err := s.reach(ctx, listener)
+	if errors.Is(err, ErrDisabled) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	seen, err := s.sees(ctx, listener, r, speaker)
+	return err == nil && seen[0], err
+}
+
+func (s *Service) Audience(ctx context.Context, who Identity, id string) (readers, others int, err error) {
+	c, _, _, err := s.member(ctx, who, id)
+	if err != nil {
+		return 0, 0, err
+	}
+	members, err := s.store.Members(ctx, c.Workspace, id)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, m := range members {
+		if m.Session == who.Session {
+			continue
+		}
+		others++
+		heard := s.broadcast(c)
+		if !heard {
+			if heard, err = s.hears(ctx, m.Identity, who); err != nil {
+				return 0, 0, err
+			}
+		}
+		if heard {
+			readers++
+		}
+	}
+	return readers, others, nil
+}
+
 func (s *Service) derivedMembers(ctx context.Context, who Identity, r Reach, c ChannelRecord, now time.Time) ([]Identity, error) {
 	var candidates []Identity
 	switch c.Kind {
@@ -499,7 +581,7 @@ func (s *Service) derivedMembers(ctx context.Context, who Identity, r Reach, c C
 			candidates = append(candidates, h.Holder)
 		}
 	case KindAnnouncement:
-		live, err := s.store.Sessions(ctx, c.Workspace, now.Add(-presenceTTL), now)
+		live, err := s.store.Sessions(ctx, c.Workspace, now.Add(-s.opts.PresenceTTL), now)
 		if err != nil {
 			return nil, err
 		}

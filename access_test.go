@@ -351,3 +351,98 @@ func TestToolArgumentsAreRefusedNotTrimmed(t *testing.T) {
 		t.Errorf("close with a non string decision = %v", err)
 	}
 }
+
+func TestSendReportsHowManyMembersCanReadIt(t *testing.T) {
+	f := newFixture(t, FixedPolicy{Level: ReachWorkspace}, func(o *Options) {
+		o.Access = accessFunc(func(v, a Identity) (bool, error) { return v.Attrs == "wide" || a.Attrs == "shared", nil })
+	})
+	ctx := context.Background()
+	owner, listener, hidden := who("u1", "", "a"), who("u2", "", "b"), who("u3", "", "c")
+	owner.Attrs, listener.Attrs, hidden.Attrs = "shared", "wide", "private"
+	ch := chk[Channel](t)(f.svc.OpenChannel(ctx, owner, KindResource, "x", "", ""))
+	for _, w := range []Identity{listener, hidden} {
+		chk[Channel](t)(f.svc.JoinChannel(ctx, w, ch.ID))
+	}
+	res := chk[Result](t)(f.svc.Call(ctx, hidden, "write_message", map[string]any{"channel_id": ch.ID, "kind": "note", "body": "hello"}))
+	sent := res.Data.(map[string]any)
+	if sent["readers"] != 1 || sent["other_members"] != 2 {
+		t.Errorf("sent = %v", sent)
+	}
+	chk[[]Session](t)(f.svc.SessionList(ctx, owner, ""))
+	if _, err := f.svc.OpenChannel(ctx, hidden, KindDirect, "", "", "a"); !errors.Is(err, ErrNotVisible) {
+		t.Errorf("direct channel to a session that cannot see the sender = %v", err)
+	}
+}
+
+func TestOpeningAResourceJoinsTheVisibleChannelOnIt(t *testing.T) {
+	f := newFixture(t, reachByUser(map[string]Reach{"u1": ReachWorkspace, "u2": ReachTeam, "u3": ReachOwn}), nil)
+	ctx := context.Background()
+	wide := chk[Channel](t)(f.svc.OpenChannel(ctx, who("u1", "red", "a"), KindResource, "x", "", ""))
+	mate := chk[Channel](t)(f.svc.OpenChannel(ctx, who("u2", "red", "b"), KindResource, "x", "", ""))
+	alone := chk[Channel](t)(f.svc.OpenChannel(ctx, who("u3", "red", "c"), KindResource, "x", "", ""))
+	if mate.ID != wide.ID || alone.ID == wide.ID {
+		t.Errorf("channels = %s, %s, %s", wide.ID, mate.ID, alone.ID)
+	}
+}
+
+type remoteRecorder struct {
+	tool string
+	args map[string]any
+}
+
+func (r *remoteRecorder) Call(_ context.Context, tool string, args map[string]any) (string, error) {
+	r.tool, r.args = tool, args
+	return "stored", nil
+}
+
+func TestHostedChannelCallsLeaveOnlyWhenAsked(t *testing.T) {
+	remote := &remoteRecorder{}
+	f := newFixture(t, FixedPolicy{Level: ReachOwn}, func(o *Options) { o.Remote = remote })
+	ctx := context.Background()
+	a := who("u1", "", "a")
+	ch := chk[Channel](t)(f.svc.OpenChannel(ctx, a, KindResource, "x", "", ""))
+	chk[Result](t)(f.svc.Call(ctx, a, "write_message", map[string]any{"channel_id": ch.ID, "kind": "note", "body": "local"}))
+	if remote.tool != "" {
+		t.Fatalf("a local message was forwarded: %v", remote.args)
+	}
+	send := map[string]any{"channel_id": "h1", "kind": "note", "body": "hello", "hosted": true}
+	res := chk[Result](t)(f.svc.Call(ctx, a, "write_message", send))
+	if _, leaked := remote.args["hosted"]; res.Data != "stored" || remote.tool != "write_message" || remote.args["body"] != "hello" || leaked {
+		t.Errorf("result %v, forwarded %s %v", res.Data, remote.tool, remote.args)
+	}
+	remote.tool = ""
+	send["body"] = "password = hunter2hunter2"
+	if _, err := f.svc.Call(ctx, a, "write_message", send); !errors.Is(err, ErrScreened) || remote.tool != "" {
+		t.Errorf("a secret was forwarded: %v, %s", err, remote.tool)
+	}
+	for tool, args := range map[string]map[string]any{"claim_resource": {"resource": "x", "hosted": true}, "read_message": {"channel_id": "h1", "hosted": "yes"}} {
+		if _, err := f.svc.Call(ctx, a, tool, args); !errors.Is(err, ErrBadInput) {
+			t.Errorf("%s error = %v", tool, err)
+		}
+	}
+	plain := newFixture(t, FixedPolicy{Level: ReachOwn}, nil)
+	if _, err := plain.svc.Call(ctx, a, "list_channels", map[string]any{"hosted": true}); !errors.Is(err, ErrBadInput) {
+		t.Errorf("hosted call without a hosted service = %v", err)
+	}
+}
+
+func TestRetentionShorterThanSealingErasesWithoutSealing(t *testing.T) {
+	f := newFixture(t, FixedPolicy{Level: ReachOwn}, func(o *Options) { o.HotAfterClose, o.KeepClosed = 48*time.Hour, 24*time.Hour })
+	ctx := context.Background()
+	a := who("u1", "", "a")
+	ch := chk[Channel](t)(f.svc.OpenChannel(ctx, a, KindResource, "x", "", ""))
+	chk[int64](t)(f.svc.Send(ctx, a, ch.ID, MsgNote, "hello"))
+	noerr(t, f.svc.CloseChannel(ctx, a, ch.ID, CloseInput{}))
+	f.clk.advance(23 * time.Hour)
+	if next := chk[time.Time](t)(f.svc.Sweep(ctx, "w1", ch.ID)); !next.Equal(f.clk.now().Add(time.Hour)) {
+		t.Fatalf("next = %v", next)
+	}
+	if c := chk[ChannelRecord](t)(f.svc.store.Channel(ctx, "w1", ch.ID)); c.Sealed {
+		t.Error("the channel was sealed")
+	}
+	f.clk.advance(time.Hour)
+	chk[time.Time](t)(f.svc.Sweep(ctx, "w1", ch.ID))
+	if _, err := f.svc.Read(ctx, a, ch.ID, true); !errors.Is(err, ErrNotFound) {
+		t.Errorf("read after erase = %v", err)
+	}
+}

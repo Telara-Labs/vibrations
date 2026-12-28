@@ -77,7 +77,7 @@ func (sv *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error 
 		case "ping":
 			resp.Result = map[string]any{}
 		case "tools/list":
-			resp.Result = map[string]any{"tools": Tools()}
+			resp.Result = map[string]any{"tools": sv.Service.Tools()}
 		case "tools/call":
 			resp.Result = sv.call(ctx, req.Params, client)
 		default:

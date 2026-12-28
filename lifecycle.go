@@ -93,12 +93,16 @@ func (s *Service) deadline(c ChannelRecord) time.Time {
 		if s.opts.IdleClose > 0 {
 			return c.Active.Add(s.opts.IdleClose)
 		}
-	case !c.Sealed:
+	case !c.Sealed && !s.dropsUnsealed():
 		return c.ClosedAt.Add(s.opts.HotAfterClose)
 	case s.opts.KeepClosed > 0:
 		return c.ClosedAt.Add(s.opts.KeepClosed)
 	}
 	return time.Time{}
+}
+
+func (s *Service) dropsUnsealed() bool {
+	return s.opts.KeepClosed > 0 && s.opts.KeepClosed <= s.opts.HotAfterClose
 }
 
 func (s *Service) arm(ctx context.Context, c ChannelRecord, active time.Time) error {
@@ -133,7 +137,7 @@ func (s *Service) Sweep(ctx context.Context, workspace, id string) (time.Time, e
 			if errors.Is(err, ErrClosed) {
 				err = nil
 			}
-		case !c.Sealed:
+		case !c.Sealed && !s.dropsUnsealed():
 			err = s.seal(ctx, c)
 		default:
 			e := s.event(actor, "erase_channel", id)
