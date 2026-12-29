@@ -1197,3 +1197,96 @@ func TestAHiddenChannelDoesNotBlockAnotherOneOnTheSameResource(t *testing.T) {
 		t.Errorf("channels %s, %s and %s", first, second, third)
 	}
 }
+
+func TestWorkspacesStaySeparateInTheRulesThemselves(t *testing.T) {
+	f := newFixture(t, FixedPolicy{Level: ReachWorkspace}, func(o *Options) {
+		o.Access = accessFunc(func(Identity, Identity) (bool, error) { return true, nil })
+	})
+	here, there := who("u1", "red", "a"), who("u1", "red", "a")
+	there.Workspace = "w2"
+	for _, r := range []Reach{ReachOwn, ReachTeam, ReachWorkspace} {
+		if visible(r, here, there) || !visible(r, here, here) {
+			t.Errorf("%s reach confuses two workspaces", r)
+		}
+	}
+	c := ChannelRecord{ID: "c", Workspace: "w2", Kind: KindTask, Reach: ReachWorkspace, Owner: there}
+	if err := f.svc.authorize(context.Background(), here, ReachWorkspace, c); !errors.Is(err, ErrNotVisible) {
+		t.Errorf("a channel of another workspace = %v", err)
+	}
+}
+
+func TestTeamReachWithoutATeamStaysWithThePerson(t *testing.T) {
+	f := newFixture(t, FixedPolicy{Level: ReachTeam}, nil)
+	ctx := context.Background()
+	c := chk[Channel](t)(f.svc.OpenChannel(ctx, who("u1", "", "a"), KindTask, "ABC-1", "", ""))
+	if c.Reach != ReachOwn {
+		t.Errorf("reach = %s", c.Reach)
+	}
+	if again := chk[Channel](t)(f.svc.OpenChannel(ctx, who("u1", "", "b"), KindTask, "ABC-1", "", "")); again.ID != c.ID {
+		t.Error("two sessions of one person got two channels")
+	}
+	if other := chk[Channel](t)(f.svc.OpenChannel(ctx, who("u2", "", "c"), KindTask, "ABC-1", "", "")); other.ID == c.ID {
+		t.Error("another person without a team was let in")
+	}
+}
+
+func TestACallFailsWhenItsUnreadNoticeCannotBeChecked(t *testing.T) {
+	down := errors.New("the service is down")
+	var broken error
+	f := newFixture(t, FixedPolicy{Level: ReachWorkspace}, func(o *Options) {
+		o.Access = accessFunc(func(Identity, Identity) (bool, error) { return broken == nil, broken })
+	})
+	ctx := context.Background()
+	a, b := who("u1", "", "a"), who("u2", "", "b")
+	id := chk[Channel](t)(f.svc.OpenChannel(ctx, b, KindTask, "ABC-1", "", "")).ID
+	chk[Channel](t)(f.svc.JoinChannel(ctx, a, id))
+	chk[int64](t)(f.svc.Send(ctx, b, id, MsgNote, "m"))
+	_, _, err := f.svc.Claim(ctx, a, "x.go", "", 0)
+	noerr(t, err)
+	broken = down
+	if res, err := f.svc.Call(ctx, a, "release_resource", map[string]any{"resource": "x.go"}); !errors.Is(err, down) || res.Data != nil {
+		t.Errorf("release with the access service down = %+v, %v", res, err)
+	}
+}
+
+func TestAPageEndsWhereTheMessagesEnd(t *testing.T) {
+	f := newFixture(t, FixedPolicy{Level: ReachOwn}, nil)
+	ctx := context.Background()
+	a := who("u1", "", "a")
+	id := chk[Channel](t)(f.svc.OpenChannel(ctx, a, KindTask, "ABC-1", "", "")).ID
+	if p := chk[Page](t)(f.svc.ReadPage(ctx, a, id, true, 0)); p.Next != 0 || p.Notice != "" {
+		t.Errorf("an empty channel gives %+v", p)
+	}
+	for range PageSize {
+		chk[int64](t)(f.svc.Send(ctx, a, id, MsgNote, "m"))
+	}
+	if p := chk[Page](t)(f.svc.ReadPage(ctx, a, id, true, 0)); len(p.Messages) != PageSize || p.Next != 0 {
+		t.Errorf("a full page gives %d messages and continues after %d", len(p.Messages), p.Next)
+	}
+	chk[int64](t)(f.svc.Send(ctx, a, id, MsgNote, "m"))
+	if p := chk[Page](t)(f.svc.ReadPage(ctx, a, id, true, 0)); len(p.Messages) != PageSize || p.Next != p.Messages[PageSize-1].ID {
+		t.Errorf("a longer channel gives %d messages and continues after %d", len(p.Messages), p.Next)
+	}
+}
+
+func TestArgumentsAtTheirEdges(t *testing.T) {
+	schema := obj([]string{"list"}, map[string]any{"list": map[string]any{"type": "array"}, "n": map[string]any{"type": "integer"}})
+	for _, x := range []struct {
+		list, n any
+		ok      bool
+	}{
+		{[]any{"a", "b"}, nil, true}, {[]any{}, 0.0, true}, {[]any{"a"}, 0, true}, {[]any{"a"}, float64(1 << 53), true},
+		{nil, 1.0, false}, {"a", nil, false}, {[]any{2.0}, nil, false}, {[]any{2.0, "a"}, nil, false}, {[]any{"a", 2.0}, nil, false},
+		{[]any{" "}, nil, false}, {[]any{" ", "a"}, nil, false}, {[]any{"a"}, -1, false}, {[]any{"a"}, 0.5, false}, {[]any{"a"}, float64(1<<53) * 2, false},
+	} {
+		if err := CheckArguments(schema, map[string]any{"list": x.list, "n": x.n}); (err == nil) != x.ok || err != nil && !errors.Is(err, ErrBadInput) {
+			t.Errorf("list %v and n %v = %v", x.list, x.n, err)
+		}
+	}
+	f := newFixture(t, FixedPolicy{Level: ReachOwn}, nil)
+	for minutes, ok := range map[float64]bool{1440: true, 1441: false} {
+		if _, err := f.svc.Call(context.Background(), who("u1", "", "a"), "claim_resource", map[string]any{"resource": "x", "ttl_minutes": minutes}); (err == nil) != ok {
+			t.Errorf("a claim of %v minutes = %v", minutes, err)
+		}
+	}
+}
