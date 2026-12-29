@@ -8,7 +8,8 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const schema = `
@@ -54,7 +55,22 @@ const channelColumns = `c.id, c.live_key, c.workspace, c.kind, c.resource, c.nam
 
 type sqliteStore struct{ db *sql.DB }
 
+const openWait = 10 * time.Second
+
+// Bounded wait inside one call: SQLite answers busy at once, without its own wait, while another process creates the file.
 func openSQLite(path string) (*sqliteStore, error) {
+	deadline := time.Now().Add(openWait)
+	for {
+		s, err := connectSQLite(path)
+		var busy *sqlite.Error
+		if err == nil || !errors.As(err, &busy) || busy.Code()&0xff != sqlite3.SQLITE_BUSY || time.Now().After(deadline) {
+			return s, err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func connectSQLite(path string) (*sqliteStore, error) {
 	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate")
 	if err != nil {
 		return nil, err
@@ -442,7 +458,7 @@ func (s *sqliteStore) MarkRead(ctx context.Context, workspace, channel, session 
 
 func (s *sqliteStore) Unread(ctx context.Context, workspace, session string) ([]UnreadRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+channelColumns+`, x.session, x.user, x.team, x.attrs, COUNT(x.id) FROM members m
-		JOIN channels c ON c.id=m.channel AND c.closed=0
+		JOIN channels c ON c.id=m.channel
 		JOIN messages x ON x.channel=m.channel AND x.id>m.last_read AND x.session<>m.session
 		WHERE m.session=? AND c.workspace=? GROUP BY c.id, x.session, x.user, x.team, x.attrs ORDER BY c.id, x.session`, session, workspace)
 	return collect(rows, err, func(r *sql.Rows) (UnreadRecord, error) {

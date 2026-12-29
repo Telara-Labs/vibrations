@@ -67,13 +67,15 @@ var secretPatterns = []struct {
 }{
 	{"aws access key", regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)},
 	{"private key", regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`)},
-	{"github token", regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{30,}\b`)},
+	{"github token", regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}`)},
+	{"gitlab token", regexp.MustCompile(`\bgl(?:pat|ptt|dt|rt|cbt)-[A-Za-z0-9_\-]{20,}`)},
 	{"slack token", regexp.MustCompile(`\bxox[abprs]-[A-Za-z0-9-]{10,}\b`)},
 	{"google api key", regexp.MustCompile(`\bAIza[0-9A-Za-z_\-]{35}\b`)},
 	{"api secret key", regexp.MustCompile(`\bsk-[A-Za-z0-9_\-]{20,}\b`)},
 	{"jwt", regexp.MustCompile(`\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b`)},
 	{"bearer token", regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._\-]{20,}`)},
-	{"credential assignment", regexp.MustCompile(`(?i)\b(?:api[_-]?key|secret|token|password|passwd|private[_-]?key)\b["']?\s*[:=]\s*["']?[A-Za-z0-9_\-/+=.]{8,}`)},
+	{"credential assignment", regexp.MustCompile(`(?i)(?:api[_-]?key|access[_-]?key|secret|token|password|passwd|private[_-]?key)["']?\s*[:=]\s*["']?[A-Za-z0-9_\-/+=.]{8,}`)},
+	{"credential in a url", regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.\-]*://[^\s/:@]*:[^\s/@]+@`)},
 }
 
 var piiPatterns = []struct {

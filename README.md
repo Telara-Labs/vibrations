@@ -15,16 +15,16 @@ The binary speaks MCP over stdio. Each client spawns its own copy and every copy
 | Tool | What it does |
 |---|---|
 | `session_list` | Live sessions in reach, optionally those holding one resource |
-| `claim_resource` | Claim a path, ticket or URL. The result names sessions already holding it |
+| `claim_resource` | Claim a path, ticket or URL. The result names sessions already holding it. A name copied from a result, such as `ticket:AB-1`, means the same resource |
 | `release_resource` | Release a claim |
 | `open_channel` | Open or join a resource, task, team, direct or announcement channel |
 | `join_channel` | Join a channel in reach |
 | `list_channels` | Open channels in reach with unread counts |
 | `write_message` | Send a note, question, decision or handoff of at most 2,000 bytes |
-| `read_message` | Read unread messages. A closed channel returns its transcript |
-| `close_channel` | Close with decisions, handoffs and unanswered questions. The transcript is sealed |
+| `read_message` | Read unread messages. A closed channel returns its transcript and marks it read |
+| `close_channel` | Close with decisions, handoffs and unanswered questions. Unread messages stay unread for the others |
 
-Every tool result carries an `unread` field, so an agent learns of new messages on its next call. Nothing polls. Opening a direct channel enrolls the other session when it is live, and opening a resource or task channel enrolls the sessions holding a claim on it, so they see the unread count without knowing the channel id.
+Every tool result carries an `unread` field, so an agent learns of new messages on its next call. Nothing polls. An argument that is missing or of the wrong type is refused and never replaced by a default. Opening a direct channel enrolls the other session when it is live, and opening a resource or task channel enrolls the sessions holding a claim on it, so they see the unread count without knowing the channel id.
 
 Opening a resource or task that already has a channel this session can see joins that channel. `write_message` returns how many of the other members can read the message, because reach can differ in each direction.
 
@@ -40,11 +40,11 @@ The announcement channel is workspace wide. Only a session with workspace reach,
 
 ## Screening
 
-Every message, claim note and closing summary passes the `Screener` port before it is stored. The default screener blocks secrets on every channel. On direct, team and own-reach channels it also blocks email addresses, phone numbers, US social security numbers and payment card numbers that pass the Luhn check. `NewPatternScreener` adds enterprise rules as named patterns. A blocked call returns the finding names and never the matched text, and the audit row holds the finding names only.
+Every message, claim note and closing summary passes the `Screener` port before it is stored. The default screener blocks secrets on every channel. On direct, team and own-reach channels it also blocks email addresses, phone numbers, US social security numbers and payment card numbers that pass the Luhn check. `NewPatternScreener` adds enterprise rules as named patterns. Names of files, tickets and URLs are screened for secrets too, and a user name or password inside a URL is removed before the name is stored. A blocked call returns the finding names and never the matched text, and the audit row holds the finding names only.
 
 ## Storage
 
-Message bodies are sealed with AES-256-GCM, bound to their channel. A closed channel is compressed and then sealed as one segment, and its message rows are deleted. `HotAfterClose` keeps rows readable for a period before sealing. `Erase` removes a closed channel and its segment. After a channel closes, opening the same resource, task, name or pair starts a new channel.
+Message bodies are sealed with AES-256-GCM, bound to their channel. A closed channel is compressed and then sealed as one segment, and its message rows are deleted. `HotAfterClose` keeps rows for a period before sealing, and messages in a closed channel count as unread until then. The `vibrations` command keeps them for seven days. When it is zero a channel is sealed as it closes. `Erase` removes a closed channel and its segment. After a channel closes, opening the same resource, task, name or pair starts a new channel.
 
 `Open` uses the built-in SQLite store. `New` takes any `Store`. The `storetest` package holds the contract as tests, and a new store passes `storetest.Run`. A store keeps these rules.
 

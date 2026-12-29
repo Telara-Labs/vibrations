@@ -31,6 +31,11 @@ func run() error {
 	workspace := flag.String("workspace", "local", "workspace name")
 	session := flag.String("session", "", "session id, generated when empty")
 	flag.Parse()
+	switch coordination.Reach(*reach) {
+	case coordination.ReachOwn, coordination.ReachTeam, coordination.ReachWorkspace:
+	default:
+		return fmt.Errorf("reach must be own, team or workspace, not %q", *reach)
+	}
 
 	if *session == "" {
 		b := make([]byte, 6)
@@ -47,9 +52,10 @@ func run() error {
 		return err
 	}
 	svc, err := coordination.Open(coordination.Options{
-		Path:   filepath.Join(*dir, "coordination.db"),
-		Policy: coordination.FixedPolicy{Level: coordination.Reach(*reach)},
-		Sealer: sealer,
+		Path:          filepath.Join(*dir, "coordination.db"),
+		Policy:        coordination.FixedPolicy{Level: coordination.Reach(*reach)},
+		Sealer:        sealer,
+		HotAfterClose: coordination.LocalHotAfterClose,
 	})
 	if err != nil {
 		return err

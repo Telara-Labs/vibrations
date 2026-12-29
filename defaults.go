@@ -66,20 +66,39 @@ func NewKeySealer(key []byte) (*KeySealer, error) {
 func LoadKeySealer(path string) (*KeySealer, error) {
 	key, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		key = make([]byte, 32)
-		if _, err := rand.Read(key); err != nil {
-			return nil, err
+		if err := createKey(path); err != nil {
+			return nil, fmt.Errorf("create the key file: %w", err)
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(path, key, 0o600); err != nil {
-			return nil, err
-		}
-	} else if err != nil {
+		key, err = os.ReadFile(path)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return NewKeySealer(key)
+}
+
+func createKey(path string) error {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	draft, err := os.CreateTemp(dir, ".key-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(draft.Name())
+	_, err = draft.Write(key)
+	if err := errors.Join(err, draft.Sync(), draft.Close()); err != nil {
+		return err
+	}
+	if err := os.Link(draft.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return nil
 }
 
 func (s *KeySealer) Seal(aad string, plain []byte) ([]byte, error) {
@@ -98,25 +117,58 @@ func (s *KeySealer) Open(aad string, sealed []byte) ([]byte, error) {
 	return s.aead.Open(nil, sealed[:n], sealed[n:], []byte(aad))
 }
 
+const (
+	ticketPrefix = "ticket:"
+	urlPrefix    = "url:"
+	pathPrefix   = "path:"
+)
+
 func ResourceKey(raw string) (string, error) {
+	key := raw
+	for range 8 {
+		next, err := resourceKeyOnce(key)
+		if err != nil || next == key {
+			return next, err
+		}
+		key = next
+	}
+	return "", fmt.Errorf("%w: resource has no stable name", ErrBadInput)
+}
+
+func resourceKeyOnce(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
+	file, isPath := strings.CutPrefix(s, pathPrefix)
+	if isPath {
+		s = strings.TrimSpace(file)
+	}
 	if s == "" {
 		return "", fmt.Errorf("%w: resource is empty", ErrBadInput)
 	}
-	if isTicket(s) {
-		return "ticket:" + strings.ToUpper(s), nil
+	if isPath {
+		return pathPrefix + filepath.ToSlash(filepath.Clean(s)), nil
 	}
-	if i := strings.Index(s, "://"); i > 0 {
-		scheme := strings.ToLower(s[:i])
-		rest := s[i+3:]
+	if ticket := strings.TrimPrefix(s, ticketPrefix); isTicket(ticket) {
+		return ticketPrefix + strings.ToUpper(ticket), nil
+	}
+	if scheme, rest, ok := strings.Cut(strings.TrimPrefix(s, urlPrefix), "://"); ok && scheme != "" {
 		if j := strings.IndexAny(rest, "?#"); j >= 0 {
 			rest = rest[:j]
 		}
 		host, path, _ := strings.Cut(rest, "/")
+		host = host[strings.LastIndex(host, "@")+1:]
 		path = strings.TrimRight(filepath.ToSlash(filepath.Clean("/"+path)), "/")
-		return "url:" + scheme + "://" + strings.ToLower(host) + path, nil
+		return urlPrefix + strings.ToLower(scheme) + "://" + strings.ToLower(host) + path, nil
 	}
-	return "path:" + filepath.ToSlash(filepath.Clean(s)), nil
+	return pathPrefix + filepath.ToSlash(filepath.Clean(s)), nil
+}
+
+func resourceName(key string) string {
+	for _, prefix := range []string{ticketPrefix, urlPrefix, pathPrefix} {
+		if name, ok := strings.CutPrefix(key, prefix); ok {
+			return name
+		}
+	}
+	return key
 }
 
 func isTicket(s string) bool {

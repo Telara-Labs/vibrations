@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"time"
 )
 
@@ -82,7 +84,12 @@ func (s *Service) remote(ctx context.Context, who Identity, name string, args ma
 	if err != nil {
 		return Result{}, err
 	}
-	texts := append(append(append([]string{argStr(args, "body"), argStr(args, "name")}, in.Decisions...), in.Handoffs...), in.Unanswered...)
+	texts := append(append(append([]string{}, in.Decisions...), in.Handoffs...), in.Unanswered...)
+	for _, v := range args {
+		if text, ok := v.(string); ok {
+			texts = append(texts, text)
+		}
+	}
 	if err := s.screen(ctx, who, KindResource, r, false, texts...); err != nil {
 		return Result{}, err
 	}
@@ -148,6 +155,62 @@ func argInt(a map[string]any, k string) int {
 	return 0
 }
 
+var argKinds = map[string]string{"string": "text", "boolean": "true or false", "integer": "a whole number of zero or more", "array": "a list of non-empty strings"}
+
+func checkArgs(name string, args map[string]any) error {
+	for _, t := range Tools() {
+		if t.Name == name {
+			return CheckArguments(t.InputSchema, args)
+		}
+	}
+	return nil
+}
+
+func CheckArguments(schema, args map[string]any) error {
+	required, _ := schema["required"].([]string)
+	for _, key := range required {
+		if args[key] == nil {
+			return fmt.Errorf("%w: %s is required", ErrBadInput, key)
+		}
+	}
+	properties, _ := schema["properties"].(map[string]any)
+	for key, property := range properties {
+		if args[key] == nil {
+			continue
+		}
+		want, ok := property.(map[string]any)["type"].(string), true
+		switch want {
+		case "string":
+			_, ok = args[key].(string)
+		case "boolean":
+			_, ok = args[key].(bool)
+		case "integer":
+			ok = wholeNumber(args[key])
+		case "array":
+			var items []any
+			items, ok = args[key].([]any)
+			for _, item := range items {
+				text, is := item.(string)
+				ok = ok && is && strings.TrimSpace(text) != ""
+			}
+		}
+		if !ok {
+			return fmt.Errorf("%w: %s must be %s", ErrBadInput, key, argKinds[want])
+		}
+	}
+	return nil
+}
+
+func wholeNumber(v any) bool {
+	switch n := v.(type) {
+	case float64:
+		return n >= 0 && n <= 1<<53 && n == math.Trunc(n)
+	case int:
+		return n >= 0
+	}
+	return false
+}
+
 func (s *Service) Call(ctx context.Context, who Identity, name string, args map[string]any) (Result, error) {
 	var res Result
 	var err error
@@ -160,12 +223,18 @@ func (s *Service) Call(ctx context.Context, who Identity, name string, args map[
 			return s.remote(ctx, who, name, args)
 		}
 	}
+	if err := checkArgs(name, args); err != nil {
+		return res, err
+	}
 	switch name {
 	case "session_list":
 		res.Data, err = s.SessionList(ctx, who, argStr(args, "resource"))
 	case "claim_resource":
-		res.Data, res.Notes, err = s.Claim(ctx, who, argStr(args, "resource"), argStr(args, "note"),
-			time.Duration(argInt(args, "ttl_minutes"))*time.Minute)
+		minutes := argInt(args, "ttl_minutes")
+		if minutes > int(MaxClaimTTL/time.Minute) {
+			return res, fmt.Errorf("%w: claim lifetime exceeds %s", ErrBadInput, MaxClaimTTL)
+		}
+		res.Data, res.Notes, err = s.Claim(ctx, who, argStr(args, "resource"), argStr(args, "note"), time.Duration(minutes)*time.Minute)
 	case "release_resource":
 		res.Notes, err = s.Release(ctx, who, argStr(args, "resource"))
 		res.Data = map[string]bool{"released": err == nil}

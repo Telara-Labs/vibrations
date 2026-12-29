@@ -745,8 +745,8 @@ func TestTwoProcessesShareOneStore(t *testing.T) {
 		t.Fatalf("unread = %v, %v", u, err)
 	}
 	msgs, err := second.Read(ctx, b, cb.ID, true)
-	if err != nil || len(msgs) != PageSize {
-		t.Fatalf("read page = %d, %v", len(msgs), err)
+	if err != nil || len(msgs) != 100 {
+		t.Fatalf("read = %d of 100, %v", len(msgs), err)
 	}
 }
 
