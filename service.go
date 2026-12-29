@@ -427,6 +427,9 @@ func (s *Service) OpenChannel(ctx context.Context, who Identity, kind Kind, reso
 	enroll := []Identity{who}
 	switch kind {
 	case KindResource, KindTask:
+		if strings.TrimSpace(resource) == "" {
+			return Channel{}, fmt.Errorf("%w: a %s channel needs a resource, such as a ticket, path or URL", ErrBadInput, kind)
+		}
 		if c.Resource, err = s.resourceKey(resource); err != nil {
 			return Channel{}, err
 		}
@@ -753,10 +756,10 @@ func (s *Service) ReadPage(ctx context.Context, who Identity, id string, all boo
 	if err != nil {
 		return Page{}, err
 	}
-	advance := !all && !c.Closed()
-	if advance {
+	if !all && !c.Closed() {
 		after = m.LastRead
 	}
+	advance := !c.Closed() && after <= m.LastRead
 	records, err := s.messages(ctx, c, after, PageSize+1)
 	if err != nil {
 		return Page{}, err

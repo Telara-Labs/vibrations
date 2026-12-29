@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -285,6 +286,44 @@ func TestChannelMessagesUnreadAndSealedAtRest(t *testing.T) {
 	all, err := f.svc.Read(ctx, b, cb.ID, true)
 	if err != nil || len(all) != 1 {
 		t.Fatalf("read all = %v, %v", all, err)
+	}
+}
+
+func TestReadingAllMarksOnlyWhatWasReadInOrder(t *testing.T) {
+	f := newFixture(t, FixedPolicy{Level: ReachOwn}, nil)
+	ctx := context.Background()
+	a, b := who("u1", "", "a"), who("u1", "", "b")
+	id := chk[Channel](t)(f.svc.OpenChannel(ctx, a, KindTask, "ABC-12", "", "")).ID
+	chk[Channel](t)(f.svc.JoinChannel(ctx, b, id))
+	var sent []int64
+	for i := range PageSize + 2 {
+		sent = append(sent, chk[int64](t)(f.svc.Send(ctx, a, id, MsgNote, "note "+strconv.Itoa(i))))
+	}
+	left := func(want int) {
+		t.Helper()
+		got := 0
+		for _, u := range chk[[]Unread](t)(f.svc.Unread(ctx, b)) {
+			got += u.Count
+		}
+		if got != want {
+			t.Fatalf("unread = %d, want %d", got, want)
+		}
+	}
+	chk[Page](t)(f.svc.ReadPage(ctx, b, id, true, sent[len(sent)-2]))
+	left(len(sent))
+	first := chk[Page](t)(f.svc.ReadPage(ctx, b, id, true, 0))
+	left(2)
+	chk[Page](t)(f.svc.ReadPage(ctx, b, id, true, first.Next))
+	left(0)
+}
+
+func TestTaskChannelWithoutAResourceSaysWhatIsMissing(t *testing.T) {
+	f := newFixture(t, FixedPolicy{Level: ReachOwn}, nil)
+	for _, kind := range []Kind{KindTask, KindResource} {
+		_, err := f.svc.OpenChannel(context.Background(), who("u1", "", "a"), kind, " ", "ABC-12", "")
+		if !errors.Is(err, ErrBadInput) || !strings.Contains(err.Error(), "needs a resource") {
+			t.Errorf("%s without a resource = %v", kind, err)
+		}
 	}
 }
 
@@ -702,12 +741,12 @@ func TestTwoProcessesShareOneStore(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	if u, err := second.Unread(ctx, b); err != nil || len(u) != 1 || u[0].Count != 50 {
+		t.Fatalf("unread = %v, %v", u, err)
+	}
 	msgs, err := second.Read(ctx, b, cb.ID, true)
 	if err != nil || len(msgs) != PageSize {
 		t.Fatalf("read page = %d, %v", len(msgs), err)
-	}
-	if u, err := second.Unread(ctx, b); err != nil || len(u) != 1 || u[0].Count != 50 {
-		t.Fatalf("unread = %v, %v", u, err)
 	}
 }
 
