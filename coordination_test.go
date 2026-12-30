@@ -1,13 +1,16 @@
 package coordination
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -903,5 +906,49 @@ func TestStdioServerSpeaksMCP(t *testing.T) {
 	res = rpc(t, srvB, `{"jsonrpc":"2.0","id":8,"method":"nope"}`, `not json`)
 	if res[0]["error"].(map[string]any)["code"].(float64) != -32601 || res[1]["error"].(map[string]any)["code"].(float64) != -32700 {
 		t.Errorf("error responses = %v", res)
+	}
+}
+
+func TestAConnectedSessionIsListedUntilItCloses(t *testing.T) {
+	f := newFixture(t, FixedPolicy{Level: ReachOwn}, nil)
+	viewer := chk[Identity](t)(LocalAuth{Workspace: "local", Session: "viewer"}.Identify(t.Context(), nil))
+	listed := func() bool {
+		return slices.ContainsFunc(chk[[]Session](t)(f.svc.SessionList(t.Context(), viewer, "")), func(s Session) bool {
+			return s.Session == "quiet"
+		})
+	}
+	srv := &Server{Service: f.svc, Auth: LocalAuth{Workspace: "local", Session: "quiet"}, Name: "t", Version: "0"}
+	in, client := io.Pipe()
+	answers, out := io.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(t.Context(), in, out) }()
+	scan := bufio.NewScanner(answers)
+	ask := func(line string) {
+		t.Helper()
+		if _, err := io.WriteString(client, line+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		if !scan.Scan() {
+			t.Fatal("no answer")
+		}
+	}
+	ask(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex"}}}`)
+	if !listed() {
+		t.Error("a session that only connected is not listed")
+	}
+	f.clk.advance(presenceTTL + time.Minute)
+	if listed() {
+		t.Error("a session past its lifetime is still listed")
+	}
+	ask(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_channels","arguments":{}}}`)
+	if !listed() {
+		t.Error("a session that only lists its channels is not listed")
+	}
+	client.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if listed() {
+		t.Error("a closed session is still listed")
 	}
 }

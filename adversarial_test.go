@@ -704,7 +704,7 @@ func TestLifetimesEndExactlyWhenTheySay(t *testing.T) {
 	if n := count("x.go"); n != 0 {
 		t.Errorf("holders at expiry = %d", n)
 	}
-	f.clk.advance(20*time.Minute - time.Millisecond)
+	f.clk.advance(presenceTTL - 10*time.Minute - time.Millisecond)
 	if n := count(""); n != 2 {
 		t.Errorf("live sessions one millisecond before presence ends = %d", n)
 	}

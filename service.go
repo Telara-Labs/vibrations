@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const presenceTTL = 30 * time.Minute
+const presenceTTL = 12 * time.Hour
 
 type Options struct {
 	Path          string
@@ -223,6 +223,20 @@ func (s *Service) resourceKey(raw string) (string, error) {
 		return "", fmt.Errorf("%w: resource is longer than %d bytes", ErrBadInput, MaxResource)
 	}
 	return s.opts.ResourceKey(raw)
+}
+
+func (s *Service) Arrive(ctx context.Context, who Identity) error {
+	if _, err := s.reach(ctx, who); err != nil {
+		return err
+	}
+	return s.store.Touch(ctx, who, s.now())
+}
+
+func (s *Service) Leave(ctx context.Context, who Identity) error {
+	if _, err := s.reach(ctx, who); err != nil {
+		return err
+	}
+	return s.store.Touch(ctx, who, time.UnixMilli(0))
 }
 
 func (s *Service) SessionList(ctx context.Context, who Identity, resource string) ([]Session, error) {

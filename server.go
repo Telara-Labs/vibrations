@@ -43,7 +43,17 @@ func (sv *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error 
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(out)
-	client := ""
+	client, arrived := "", false
+	defer func() {
+		if !arrived {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if who, err := sv.Auth.Identify(ctx, map[string]string{"client": client}); err == nil {
+			_ = sv.Service.Leave(ctx, who)
+		}
+	}()
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
@@ -68,12 +78,12 @@ func (sv *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error 
 				} `json:"clientInfo"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
-			client = p.ClientInfo.Name
+			client, arrived = p.ClientInfo.Name, true
 			resp.Result = map[string]any{
 				"protocolVersion": protocolVersion,
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 				"serverInfo":      map[string]any{"name": sv.Name, "version": sv.Version},
-				"instructions":    sv.Service.instructions(),
+				"instructions":    sv.arrive(ctx, client),
 			}
 		case "ping":
 			resp.Result = map[string]any{}
@@ -89,6 +99,17 @@ func (sv *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error 
 		}
 	}
 	return sc.Err()
+}
+
+func (sv *Server) arrive(ctx context.Context, client string) string {
+	who, err := sv.Auth.Identify(ctx, map[string]string{"client": client})
+	if err == nil {
+		err = sv.Service.Arrive(ctx, who)
+	}
+	if err != nil {
+		return "Messaging other agent sessions is not working on this connection: " + err.Error()
+	}
+	return sv.Service.instructions()
 }
 
 func (sv *Server) call(ctx context.Context, params json.RawMessage, client string) map[string]any {

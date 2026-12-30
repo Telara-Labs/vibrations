@@ -95,6 +95,9 @@ func (s *Service) remote(ctx context.Context, who Identity, name string, args ma
 	if err != nil {
 		return Result{}, err
 	}
+	if err := s.store.Touch(ctx, who, s.now()); err != nil {
+		return Result{}, err
+	}
 	texts := append(append(append([]string{}, in.Decisions...), in.Handoffs...), in.Unanswered...)
 	for _, v := range args {
 		if text, ok := v.(string); ok {
@@ -263,6 +266,9 @@ func (s *Service) Call(ctx context.Context, who Identity, name string, args map[
 		if away {
 			return s.remote(ctx, who, name, args)
 		}
+	}
+	if err := s.Arrive(ctx, who); err != nil {
+		return res, err
 	}
 	switch name {
 	case "session_list":
