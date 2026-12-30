@@ -426,6 +426,61 @@ func TestHostedChannelCallsLeaveOnlyWhenAsked(t *testing.T) {
 	}
 }
 
+type failingRemote struct{}
+
+func (failingRemote) Call(context.Context, string, map[string]any) (string, error) {
+	return "", errors.New("offline")
+}
+
+func TestACallFindsWhereItsChannelLives(t *testing.T) {
+	remote := &remoteRecorder{}
+	f := newFixture(t, FixedPolicy{Level: ReachOwn}, func(o *Options) { o.Remote = remote })
+	ctx := context.Background()
+	a, b := who("u1", "", "a"), who("u1", "", "b")
+	chk[Channel](t)(f.svc.OpenChannel(ctx, b, KindTask, "B-1", "", ""))
+	call := func(tool string, args map[string]any) (Result, error) {
+		remote.tool = ""
+		return f.svc.Call(ctx, a, tool, args)
+	}
+	for _, args := range []map[string]any{{"kind": "direct", "peer": "b"}, {"kind": "task", "resource": "AB-1"}} {
+		opened := chk[Result](t)(call("open_channel", args)).Data.(Channel)
+		chk[Result](t)(call("write_message", map[string]any{"channel_id": opened.ID, "kind": "note", "body": "here"}))
+		if remote.tool != "" {
+			t.Errorf("%v left the machine: %v", args, remote.args)
+		}
+	}
+	for tool, args := range map[string]map[string]any{
+		"open_channel":  {"kind": "direct", "peer": "elsewhere"},
+		"join_channel":  {"channel_id": "h1"},
+		"write_message": {"channel_id": "h1", "kind": "note", "body": "hello"},
+		"read_message":  {"channel_id": "h1"},
+		"close_channel": {"channel_id": "h1"},
+	} {
+		if res, err := call(tool, args); err != nil || res.Data != "stored" || remote.tool != tool {
+			t.Errorf("%s = %v, %v, forwarded %q", tool, res, err, remote.tool)
+		}
+		args["hosted"] = false
+		if _, err := call(tool, args); remote.tool != "" || (err == nil && tool != "open_channel") {
+			t.Errorf("%s with hosted false = %v, forwarded %q", tool, err, remote.tool)
+		}
+	}
+	if _, err := call("write_message", map[string]any{"channel_id": "h1", "kind": "note", "body": "password = hunter2hunter2"}); !errors.Is(err, ErrScreened) || remote.tool != "" {
+		t.Errorf("a secret was forwarded: %v", err)
+	}
+	for _, tool := range []string{"session_list", "list_channels"} {
+		if res := chk[Result](t)(call(tool, map[string]any{})); res.Hosted != "stored" || res.Data == nil {
+			t.Errorf("%s = %+v", tool, res)
+		}
+		if res := chk[Result](t)(call(tool, map[string]any{"hosted": false})); res.Hosted != "" || remote.tool != "" {
+			t.Errorf("%s with hosted false = %+v", tool, res)
+		}
+	}
+	offline := newFixture(t, FixedPolicy{Level: ReachOwn}, func(o *Options) { o.Remote = failingRemote{} })
+	if res := chk[Result](t)(offline.svc.Call(ctx, a, "session_list", map[string]any{})); len(res.Notes) != 1 {
+		t.Errorf("an unread hosted list was not reported: %+v", res)
+	}
+}
+
 func TestRetentionShorterThanSealingErasesWithoutSealing(t *testing.T) {
 	f := newFixture(t, FixedPolicy{Level: ReachOwn}, func(o *Options) { o.HotAfterClose, o.KeepClosed = 48*time.Hour, 24*time.Hour })
 	ctx := context.Background()

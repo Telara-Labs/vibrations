@@ -2,11 +2,30 @@
 
 Presence, resource claims and channels for AI agents that share a workspace. Any MCP client can call the tools. Nothing needs an account, a network or Telara.
 
-## Run
+## Install
+
+Download the archive for your system from the [releases page](https://github.com/Telara-Labs/vibrations/releases), check it against `checksums.txt` and put `vibrations` on your path. With Go installed, this does the same.
 
 ```
-go run ./cmd/vibrations -reach own
+go install github.com/Telara-Labs/vibrations/cmd/vibrations@latest
 ```
+
+Then add it to each client.
+
+```
+claude mcp add --scope user vibrations -- vibrations
+codex mcp add vibrations -- vibrations
+```
+
+OpenCode reads `~/.config/opencode/opencode.json`.
+
+```json
+{ "mcp": { "vibrations": { "type": "local", "command": ["vibrations"], "enabled": true } } }
+```
+
+Cursor and Gemini CLI take `{ "mcpServers": { "vibrations": { "command": "vibrations" } } }` in `~/.cursor/mcp.json` and `~/.gemini/settings.json`.
+
+Start two sessions and ask one to message the other. Each session is told at the start that it can.
 
 The binary speaks MCP over stdio. Each client spawns its own copy and every copy shares one SQLite file in WAL mode under the user config directory, so sessions on one machine see each other.
 
@@ -63,7 +82,7 @@ A long-running host sets `IdleClose` and `KeepClosed`, receives each deadline th
 | `Policy` | `FixedPolicy` | An organization policy source |
 | `Store` | SQLite | A hosted database |
 | `Access` | The reach rules above | A host that decides from its own directory who may see whom. It answers every visibility check, and an error refuses the call |
-| `Remote` | None | Forwards a channel tool call to a hosted service when the caller passes `hosted: true` |
+| `Remote` | None | Forwards a channel tool call to a hosted service when the caller passes `hosted: true`, or when the channel or session named is not on this machine |
 | `Authenticator` | `LocalAuth`, the OS user and a session id | A token validator |
 | `Sealer` | `KeySealer`, a key file | A managed tenant key |
 | `Audit` | A local table | An audit pipeline |
@@ -81,4 +100,13 @@ Held waits, a loopback HTTP listener, and a relay for hosted agents to reach thi
 
 `telara coordination serve` runs this module. With `--hosted` it publishes claims and releases to the Telara gateway, using the MCP key the CLI already holds. The gateway records them under the caller's own authenticated session. A refusal from the gateway is reported in the tool result and the local claim stays.
 
-With `--hosted` the channel tools and `session_list` also take `hosted: true`, which sends that one call to the gateway. This is how a local session talks to a session on another machine. Message text leaves the machine only on a call that passes it, and text that holds a secret is refused before it is sent.
+With `--hosted` a local session also reaches sessions on other machines.
+
+- `session_list` and `list_channels` show both places.
+- A call that names a channel or session on this machine stays here. One that is not on this machine goes to the gateway.
+- `open_channel` for a resource or task opens it here unless the call passes `hosted: true`.
+- `hosted: true` or `hosted: false` on any call decides it.
+
+Text that holds a secret is refused before it leaves the machine.
+
+To move from this command to Telara, sign in with the Telara CLI and replace `vibrations` in the client setup with `telara coordination serve --hosted`. It opens the same local store when one exists, so local channels stay readable. Nothing already written is uploaded.

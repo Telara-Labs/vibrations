@@ -73,6 +73,7 @@ func (sv *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error 
 				"protocolVersion": protocolVersion,
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 				"serverInfo":      map[string]any{"name": sv.Name, "version": sv.Version},
+				"instructions":    sv.Service.instructions(),
 			}
 		case "ping":
 			resp.Result = map[string]any{}

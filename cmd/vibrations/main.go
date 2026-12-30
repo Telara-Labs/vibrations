@@ -13,6 +13,8 @@ import (
 	"github.com/Telara-Labs/vibrations"
 )
 
+var version = "dev"
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "coordination:", err)
@@ -67,7 +69,7 @@ func run() error {
 		Service: svc,
 		Auth:    teamAuth{coordination.LocalAuth{Workspace: *workspace, Session: *session}, *team},
 		Name:    "vibrations",
-		Version: "0.1.0",
+		Version: version,
 	}
 	return srv.Serve(ctx, os.Stdin, os.Stdout)
 }
